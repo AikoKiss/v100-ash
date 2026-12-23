@@ -1,0 +1,17 @@
+[package]
+name = "catrt-decide"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "catrt-decide"
+path = "src/main.rs"
+
+[dependencies]
+catrt-cuda = { path = "../catrt-cuda" }
+catrt-loader = { path = "../catrt-loader" }
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }

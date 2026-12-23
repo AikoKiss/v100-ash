@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/catrt-cuda",
+    "crates/catrt-loader",
+    "crates/catrt-model",
+    "crates/catrt-server",
+    "crates/catrt-modernbert",
+    "crates/catrt-decide",
+]
+exclude = [
+    "crates/catrt-kernels",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

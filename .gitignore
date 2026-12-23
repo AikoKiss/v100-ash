@@ -1,0 +1,10 @@
+/target
+/target-kernels
+/bin
+*.cubin
+*.ptx
+*.log
+*.bak
+*.tar.gz
+.DS_Store
+Thumbs.db

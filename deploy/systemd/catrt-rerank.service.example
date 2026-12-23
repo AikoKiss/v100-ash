@@ -1,0 +1,23 @@
+[Unit]
+Description=v100-ash hs-rerank-1 (ModernBERT FP16) Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/v100-ash
+ExecStart=/path/to/v100-ash/target/release/catrt-modernbert \
+  --mode rerank \
+  --host 0.0.0.0 \
+  --port 8093 \
+  --gpu 1 \
+  --model-dir /path/to/models/hs-rerank-1 \
+  --served-model-name hs-rerank-1 \
+  --cubin /path/to/v100-ash/bin/catrt_kernels_sm70.cubin
+Restart=on-failure
+RestartSec=5
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
