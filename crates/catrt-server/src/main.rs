@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
@@ -37,6 +37,35 @@ use uuid::Uuid;
 const SERVED_MODELS: &[&str] = &["qwen35-35b-a3b", "qwen36-35b-a3b", "qwen4-35b-a3b"];
 const MAX_MODEL_LEN: usize = 131_072;
 
+struct TokenPrefixCache {
+    order: VecDeque<String>,
+    map: HashMap<String, Vec<i32>>,
+    cap: usize,
+}
+
+impl TokenPrefixCache {
+    fn new(cap: usize) -> Self {
+        Self { order: VecDeque::with_capacity(cap), map: HashMap::with_capacity(cap), cap }
+    }
+
+    fn get(&self, key: &str) -> Option<Vec<i32>> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, toks: Vec<i32>) {
+        if self.map.contains_key(&key) {
+            return;
+        }
+        if self.order.len() >= self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, toks);
+    }
+}
+
 struct AppState {
     tokenizer: Tokenizer,
     template: ChatTemplate,
@@ -44,6 +73,7 @@ struct AppState {
     metrics: Arc<SpecMetrics>,
     in_flight: AtomicUsize,
     max_pending: usize,
+    tok_cache: Mutex<TokenPrefixCache>,
 }
 
 struct InFlightGuard(Arc<AppState>);
@@ -368,9 +398,93 @@ async fn chat_completions(
         prompt_str.push_str(pfx);
     }
 
-    let prompt_tokens = match encode_str(&st.tokenizer, &prompt_str) {
-        Ok(t) => t,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
+    // Bit-exact incremental chat tokenization: avoids double BPE-tokenizing the full history
+    // when computing `prefix_hint` AND reuses cached prefix tokens across shared-system & multi-turn requests!
+    // Boundary safety: `<|im_end|>` and `<|im_start|>` are special tokens (never merged across BPE),
+    // so splitting between `...<|im_end|>\n` and `<|im_start|>...` is 100% mathematically identical to full encode_str.
+    let mut prefix_hint: Option<usize> = None;
+    let prompt_tokens = if req.messages.len() >= 2 && prompt_str.len() >= 192 {
+        let pfx_str_opt = st.template.render(
+            &req.messages[..req.messages.len() - 1],
+            req.tools.as_deref(),
+            enable_thinking,
+            reasoning_effort,
+            preserve_thinking,
+            false,
+        ).ok();
+        if let Some(pfx_str) = pfx_str_opt.filter(|p| {
+            !p.is_empty()
+                && p.len() < prompt_str.len()
+                && prompt_str.starts_with(p.as_str())
+                && p.ends_with("<|im_end|>\n")
+                && prompt_str[p.len()..].starts_with("<|im_start|>")
+        }) {
+            let suffix_str = &prompt_str[pfx_str.len()..];
+            let cached_pfx = st.tok_cache.lock().unwrap().get(&pfx_str);
+            let pfx_toks = if let Some(toks) = cached_pfx {
+                toks
+            } else {
+                // Multi-turn acceleration: check if messages[..1] (e.g. long system prompt) is already cached!
+                let mut built: Option<Vec<i32>> = None;
+                if req.messages.len() >= 3 && pfx_str.len() >= 256 {
+                    if let Ok(sys_str) = st.template.render(
+                        &req.messages[..1],
+                        req.tools.as_deref(),
+                        enable_thinking,
+                        reasoning_effort,
+                        preserve_thinking,
+                        false,
+                    ) {
+                        if !sys_str.is_empty()
+                            && sys_str.len() < pfx_str.len()
+                            && pfx_str.starts_with(sys_str.as_str())
+                            && sys_str.ends_with("<|im_end|>\n")
+                            && pfx_str[sys_str.len()..].starts_with("<|im_start|>")
+                        {
+                            let cached_sys = st.tok_cache.lock().unwrap().get(&sys_str);
+                            if let Some(mut sys_toks) = cached_sys {
+                                if let Ok(mid_toks) = encode_str(&st.tokenizer, &pfx_str[sys_str.len()..]) {
+                                    sys_toks.extend_from_slice(&mid_toks);
+                                    built = Some(sys_toks);
+                                }
+                            }
+                        }
+                    }
+                }
+                let toks = match built {
+                    Some(t) => t,
+                    None => match encode_str(&st.tokenizer, &pfx_str) {
+                        Ok(t) => t,
+                        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
+                    },
+                };
+                if toks.len() >= 64 && pfx_str.len() <= 512 * 1024 {
+                    st.tok_cache.lock().unwrap().insert(pfx_str, toks.clone());
+                }
+                toks
+            };
+            let suf_toks = match encode_str(&st.tokenizer, suffix_str) {
+                Ok(t) => t,
+                Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
+            };
+            let pfx_len = pfx_toks.len();
+            let mut full = pfx_toks;
+            full.extend_from_slice(&suf_toks);
+            if full.len() >= 96 && pfx_len >= 64 && pfx_len < full.len() {
+                prefix_hint = Some(pfx_len);
+            }
+            full
+        } else {
+            match encode_str(&st.tokenizer, &prompt_str) {
+                Ok(t) => t,
+                Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
+            }
+        }
+    } else {
+        match encode_str(&st.tokenizer, &prompt_str) {
+            Ok(t) => t,
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
+        }
     };
     if prompt_tokens.is_empty() {
         return (
@@ -387,25 +501,6 @@ async fn chat_completions(
             .into_response();
     }
     let pt_count = prompt_tokens.len();
-
-    // Compute exact prefix boundary before the final message for Turn-1 prefix caching!
-    let prefix_hint = if req.messages.len() >= 2 && pt_count >= 96 {
-        st.template
-            .render(
-                &req.messages[..req.messages.len() - 1],
-                req.tools.as_deref(),
-                enable_thinking,
-                reasoning_effort,
-                preserve_thinking,
-                false,
-            )
-            .ok()
-            .and_then(|pfx_str| encode_str(&st.tokenizer, &pfx_str).ok())
-            .filter(|pfx_toks| pfx_toks.len() >= 64 && pfx_toks.len() < pt_count && prompt_tokens.starts_with(pfx_toks))
-            .map(|pfx_toks| pfx_toks.len())
-    } else {
-        None
-    };
 
     let stops = parse_stops(req.stop.as_ref());
     let want_json = req
@@ -992,6 +1087,7 @@ async fn main() -> Result<(), String> {
         metrics,
         in_flight: AtomicUsize::new(0),
         max_pending,
+        tok_cache: Mutex::new(TokenPrefixCache::new(64)),
     });
     let app = Router::new()
         .route("/health", get(health))

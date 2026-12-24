@@ -145,24 +145,68 @@ pub unsafe extern "ptx-kernel" fn qsa_topk_groups_expand_i32(
     bar_sync();
     let mut hi = *smem;
 
-    // 24 iterations resolves f32 mantissa; invariant: count(>= lo) > budget_groups >= count(>= hi).
-    let mut it = 0usize;
-    while it < 24 {
-        let mid = 0.5f32 * (lo + hi);
-        let mut lc = 0u32;
+    // 4-pass 64-bin Histogram Narrowing (64^4 = 2^24 exact f32 mantissa resolution -> 6x fewer HBM scans!).
+    // Invariant: count(> hi) <= budget_groups < count(>= lo).
+    // smem layout (288 B): s_hist[64] u32 @ 0, s_meta[8] f32/u32 @ 256.
+    let s_hist = s_cnt; // [64] u32
+    let s_meta = smem.add(64); // [8] f32
+    let mut pass = 0usize;
+    while pass < 4 {
+        let span = hi - lo;
+        if span <= 0.0f32 { break; }
+        let inv_step = 64.0f32 / span;
+        if tid < 64 { *s_hist.add(tid) = 0; }
+        if tid == 0 { *(s_meta as *mut u32) = 0; } // above_hi
+        bar_sync();
+
+        let mut above = 0u32;
         let mut g2 = tid as i32;
         while g2 < ng {
-            if *s_row.add(g2 as usize) >= mid { lc += 1; }
+            let v = *s_row.add(g2 as usize);
+            if v >= hi {
+                above += 1;
+            } else if v >= lo {
+                let mut b = ((v - lo) * inv_step) as i32;
+                if b < 0 { b = 0; } else if b > 63 { b = 63; }
+                atomic_add_shared_u32(s_hist.add(b as usize), 1);
+            }
             g2 += 256;
         }
-        if tid == 0 { *s_cnt = 0; }
+        let w_above = warp_reduce_sum(above as f32) as u32;
+        if (tid & 31) == 0 && w_above > 0 {
+            atomic_add_shared_u32(s_meta as *mut u32, w_above);
+        }
         bar_sync();
-        if lc > 0 { atomic_add_shared_u32(s_cnt, lc); }
+
+        if tid == 0 {
+            let mut cum = *(s_meta as *const u32) as i32;
+            let step = span * (1.0f32 / 64.0f32);
+            let mut chosen = 0i32;
+            if cum > budget_groups {
+                // Edge case: > budget_groups tied at >= hi
+                *s_meta.add(1) = hi;
+                *s_meta.add(2) = hi;
+            } else {
+                let mut b = 63i32;
+                while b >= 0 {
+                    cum += *s_hist.add(b as usize) as i32;
+                    if cum > budget_groups {
+                        chosen = b;
+                        break;
+                    }
+                    b -= 1;
+                }
+                let new_lo = lo + (chosen as f32) * step;
+                let new_hi = if chosen == 63 { hi } else { lo + ((chosen + 1) as f32) * step };
+                *s_meta.add(1) = new_lo;
+                *s_meta.add(2) = new_hi;
+            }
+        }
         bar_sync();
-        let cnt = *s_cnt as i32;
-        if cnt > budget_groups { lo = mid; } else { hi = mid; }
+        lo = *s_meta.add(1);
+        hi = *s_meta.add(2);
         bar_sync();
-        it += 1;
+        pass += 1;
     }
 
     // Phase 1: Emit all groups strictly > hi (guaranteed count <= budget_groups, ZERO high-score drops!).
@@ -446,20 +490,20 @@ pub unsafe extern "ptx-kernel" fn lm_logits_filter_sumexp_p2p_f16(
     }
 }
 
-/// 1-Launch Fused Prefix-Cache Hybrid State Save/Restore Kernel!
-/// Replaces 71 sequential `cuMemcpyDtoDAsync_v2` calls per GPU (~0.6 ms -> < 0.03 ms!).
-/// `mode == 0`: save `seq_slot -> pool_idx`; `mode != 0`: restore `pool_idx -> seq_slot`.
+/// 1-Launch Fused Prefix-Cache Hybrid State Save/Restore/Zero Kernel!
+/// Replaces 71 sequential `cuMemcpyDtoDAsync_v2` or `cuMemsetD8Async` calls per GPU (~0.6-1.0 ms -> < 0.04 ms!).
+/// `mode == 0`: save `seq_slot -> pool_idx`; `mode == 1`: restore `pool_idx -> seq_slot`; `mode == 2`: zero `seq_slot`.
 /// Grid: (480 + 30 + 8 + 10 = 528, 1, 1), Block: (256, 1, 1).
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn prefix_state_copy_kernel(
     gdn_ssm_scratch: *const u64,  // [30] base ptrs (stride 1,048,576 B = 262,144 u32)
-    gdn_ssm_pool: *const u64,     // [30] base ptrs
+    gdn_ssm_pool: *const u64,     // [30] base ptrs (ignored if mode == 2)
     gdn_conv_scratch: *const u64, // [30] base ptrs (stride 24,576 B = 6,144 u32)
-    gdn_conv_pool: *const u64,    // [30] base ptrs
+    gdn_conv_pool: *const u64,    // [30] base ptrs (ignored if mode == 2)
     qsa_rawk_scratch: *const u64, // [10] base ptrs (stride 1,024 B = 256 u32)
-    qsa_rawk_pool: *const u64,    // [10] base ptrs
+    qsa_rawk_pool: *const u64,    // [10] base ptrs (ignored if mode == 2)
     ple_scratch: *mut u32,        // base ptr (stride 147,456 B = 36,864 u32)
-    ple_pool: *mut u32,           // base ptr
+    ple_pool: *mut u32,           // base ptr (ignored if mode == 2)
     seq_slot: i32,
     pool_idx: i32,
     mode: i32,
@@ -468,50 +512,82 @@ pub unsafe extern "ptx-kernel" fn prefix_state_copy_kernel(
     let tid = tid_x() as usize;
     let s_idx = seq_slot as usize;
     let p_idx = pool_idx as usize;
-    let is_restore = mode != 0;
+    let is_zero = mode == 2;
+    let is_restore = mode == 1;
 
     if bid < 480 {
         let layer = bid >> 4;
         let tile = bid & 15;
         let sc_ptr = (*gdn_ssm_scratch.add(layer) as *mut u32).add(s_idx * 262144 + tile * 16384);
-        let pl_ptr = (*gdn_ssm_pool.add(layer) as *mut u32).add(p_idx * 262144 + tile * 16384);
-        let (dst, src) = if is_restore { (sc_ptr, pl_ptr as *const u32) } else { (pl_ptr, sc_ptr as *const u32) };
-        let mut i = 0usize;
-        while i < 16 {
-            let off = (i * 256 + tid) * 4;
-            stg_u4(dst.add(off), ldg_u4(src.add(off)));
-            i += 1;
+        if is_zero {
+            let mut i = 0usize;
+            while i < 16 {
+                let off = (i * 256 + tid) * 4;
+                stg_u4(sc_ptr.add(off), [0u32; 4]);
+                i += 1;
+            }
+        } else {
+            let pl_ptr = (*gdn_ssm_pool.add(layer) as *mut u32).add(p_idx * 262144 + tile * 16384);
+            let (dst, src) = if is_restore { (sc_ptr, pl_ptr as *const u32) } else { (pl_ptr, sc_ptr as *const u32) };
+            let mut i = 0usize;
+            while i < 16 {
+                let off = (i * 256 + tid) * 4;
+                stg_u4(dst.add(off), ldg_u4(src.add(off)));
+                i += 1;
+            }
         }
     } else if bid < 510 {
         let layer = bid - 480;
         let sc_ptr = (*gdn_conv_scratch.add(layer) as *mut u32).add(s_idx * 6144);
-        let pl_ptr = (*gdn_conv_pool.add(layer) as *mut u32).add(p_idx * 6144);
-        let (dst, src) = if is_restore { (sc_ptr, pl_ptr as *const u32) } else { (pl_ptr, sc_ptr as *const u32) };
-        let mut i = 0usize;
-        while i < 6 {
-            let off = (i * 256 + tid) * 4;
-            stg_u4(dst.add(off), ldg_u4(src.add(off)));
-            i += 1;
+        if is_zero {
+            let mut i = 0usize;
+            while i < 6 {
+                let off = (i * 256 + tid) * 4;
+                stg_u4(sc_ptr.add(off), [0u32; 4]);
+                i += 1;
+            }
+        } else {
+            let pl_ptr = (*gdn_conv_pool.add(layer) as *mut u32).add(p_idx * 6144);
+            let (dst, src) = if is_restore { (sc_ptr, pl_ptr as *const u32) } else { (pl_ptr, sc_ptr as *const u32) };
+            let mut i = 0usize;
+            while i < 6 {
+                let off = (i * 256 + tid) * 4;
+                stg_u4(dst.add(off), ldg_u4(src.add(off)));
+                i += 1;
+            }
         }
     } else if bid < 518 {
         let tile = bid - 510;
         let sc_ptr = ple_scratch.add(s_idx * 36864);
-        let pl_ptr = ple_pool.add(p_idx * 36864);
-        let (dst, src) = if is_restore { (sc_ptr, pl_ptr as *const u32) } else { (pl_ptr, sc_ptr as *const u32) };
-        let mut vec_i = tile * 256 + tid;
-        while vec_i < 9216 {
-            let off = vec_i * 4;
-            stg_u4(dst.add(off), ldg_u4(src.add(off)));
-            vec_i += 2048;
+        if is_zero {
+            let mut vec_i = tile * 256 + tid;
+            while vec_i < 9216 {
+                let off = vec_i * 4;
+                stg_u4(sc_ptr.add(off), [0u32; 4]);
+                vec_i += 2048;
+            }
+        } else {
+            let pl_ptr = ple_pool.add(p_idx * 36864);
+            let (dst, src) = if is_restore { (sc_ptr, pl_ptr as *const u32) } else { (pl_ptr, sc_ptr as *const u32) };
+            let mut vec_i = tile * 256 + tid;
+            while vec_i < 9216 {
+                let off = vec_i * 4;
+                stg_u4(dst.add(off), ldg_u4(src.add(off)));
+                vec_i += 2048;
+            }
         }
     } else if bid < 528 {
         if tid < 64 {
             let layer = bid - 518;
             let sc_ptr = (*qsa_rawk_scratch.add(layer) as *mut u32).add(s_idx * 256);
-            let pl_ptr = (*qsa_rawk_pool.add(layer) as *mut u32).add(p_idx * 256);
-            let (dst, src) = if is_restore { (sc_ptr, pl_ptr as *const u32) } else { (pl_ptr, sc_ptr as *const u32) };
             let off = tid * 4;
-            stg_u4(dst.add(off), ldg_u4(src.add(off)));
+            if is_zero {
+                stg_u4(sc_ptr.add(off), [0u32; 4]);
+            } else {
+                let pl_ptr = (*qsa_rawk_pool.add(layer) as *mut u32).add(p_idx * 256);
+                let (dst, src) = if is_restore { (sc_ptr, pl_ptr as *const u32) } else { (pl_ptr, sc_ptr as *const u32) };
+                stg_u4(dst.add(off), ldg_u4(src.add(off)));
+            }
         }
     }
 }

@@ -7,11 +7,17 @@ pub struct Sm70Kernels {
     pub _module: CudaModule,
     // HC
     pub hc_embed_init_f16: CudaFunc,
+    pub hc_embed_local_f16: CudaFunc,
+    pub hc_embed_add_broadcast_p2p_f16: CudaFunc,
     pub hc_rms_norm_f16: CudaFunc,
+    pub hc_rms_norm_inj_f16: CudaFunc,
     pub hc_combine_rms_norm_p2p_f16: CudaFunc,
+    pub hc_combine_rms_norm_inj_p2p_f16: CudaFunc,
     pub hc_split_silu_inj_f16: CudaFunc,
     pub hc_up_mix_hmma_prefill: CudaFunc,
+    pub hc_down_silu_hmma_64x128: CudaFunc,
     pub hc_down_reduce_silu_inj_f16: CudaFunc,
+    pub hc_down_reduce_silu_inj_part_f16: CudaFunc,
     pub hc_pack_m8_down_inj_f16: CudaFunc,
     pub hc_pack_m8_up_f16: CudaFunc,
     pub hc_down_silu_inj_m8_packed: CudaFunc,
@@ -19,7 +25,9 @@ pub struct Sm70Kernels {
     // GEMM / P2P / LM head
     pub gemv_fp16_m8: CudaFunc,
     pub gemm_fp16_hmma_128x128_v2: CudaFunc,
+    pub gemm_fp16_hmma_128x128_v3: CudaFunc,
     pub gemm_fp16_hmma_64x64: CudaFunc,
+    pub gemm_fp16_hmma_32x32: CudaFunc,
     pub gemm_fp16_hmma_64x64_splitk: CudaFunc,
     pub gemm_fp16_hmma_m16_bn16: CudaFunc,
     pub gemm_fp16_hmma_m16_splitk: CudaFunc,
@@ -78,6 +86,7 @@ pub struct Sm70Kernels {
     pub qsa_indexer_prep_f16: CudaFunc,
     pub qsa_update_raw_k_ring_f16: CudaFunc,
     pub qsa_indexer_score_f16: CudaFunc,
+    pub qsa_indexer_score_hmma_f16: CudaFunc,
     pub qsa_topk_groups_expand_i32: CudaFunc,
     pub qsa_fp8_causal_flash_hmma_f16: CudaFunc,
     pub qsa_fp8_sparse_attn_hmma_f16: CudaFunc,
@@ -113,18 +122,26 @@ impl Sm70Kernels {
         };
         Ok(Self {
             hc_embed_init_f16: g("hc_embed_init_f16")?,
+            hc_embed_local_f16: g("hc_embed_local_f16")?,
+            hc_embed_add_broadcast_p2p_f16: g("hc_embed_add_broadcast_p2p_f16")?,
             hc_rms_norm_f16: g("hc_rms_norm_f16")?,
+            hc_rms_norm_inj_f16: g("hc_rms_norm_inj_f16")?,
             hc_combine_rms_norm_p2p_f16: g("hc_combine_rms_norm_p2p_f16")?,
+            hc_combine_rms_norm_inj_p2p_f16: g("hc_combine_rms_norm_inj_p2p_f16")?,
             hc_split_silu_inj_f16: g("hc_split_silu_inj_f16")?,
             hc_up_mix_hmma_prefill: g("hc_up_mix_hmma_prefill")?,
+            hc_down_silu_hmma_64x128: g("hc_down_silu_hmma_64x128")?,
             hc_down_reduce_silu_inj_f16: g("hc_down_reduce_silu_inj_f16")?,
+            hc_down_reduce_silu_inj_part_f16: g("hc_down_reduce_silu_inj_part_f16")?,
             hc_pack_m8_down_inj_f16: g("hc_pack_m8_down_inj_f16")?,
             hc_pack_m8_up_f16: g("hc_pack_m8_up_f16")?,
             hc_down_silu_inj_m8_packed: g("hc_down_silu_inj_m8_packed")?,
             hc_up_mix_m8_packed: g("hc_up_mix_m8_packed")?,
             gemv_fp16_m8: g("gemv_fp16_m8")?,
             gemm_fp16_hmma_128x128_v2: g("gemm_fp16_hmma_128x128_v2")?,
+            gemm_fp16_hmma_128x128_v3: g("gemm_fp16_hmma_128x128_v3")?,
             gemm_fp16_hmma_64x64: g("gemm_fp16_hmma_64x64")?,
+            gemm_fp16_hmma_32x32: g("gemm_fp16_hmma_32x32")?,
             gemm_fp16_hmma_64x64_splitk: g("gemm_fp16_hmma_64x64_splitk")?,
             gemm_fp16_hmma_m16_bn16: g("gemm_fp16_hmma_m16_bn16")?,
             gemm_fp16_hmma_m16_splitk: g("gemm_fp16_hmma_m16_splitk")?,
@@ -155,9 +172,9 @@ impl Sm70Kernels {
             moe_plan_tiles_prefill_bm16: g("moe_plan_tiles_prefill_bm16")?,
             moe_nvfp4_w13_swiglu_hmma_prefill_bm16: g_carve100("moe_nvfp4_w13_swiglu_hmma_prefill_bm16")?,
             moe_nvfp4_w2_hmma_prefill_bm16_f16: g_carve100("moe_nvfp4_w2_hmma_prefill_bm16_f16")?,
-            moe_nvfp4_w13_swiglu_hmma_prefill_bm32: g_carve100("moe_nvfp4_w13_swiglu_hmma_prefill_bm32")?,
-            moe_nvfp4_w2_hmma_prefill_bm32_f16: g_carve100("moe_nvfp4_w2_hmma_prefill_bm32_f16")?,
-            moe_nvfp4_w13_swiglu_hmma_prefill: g_carve100("moe_nvfp4_w13_swiglu_hmma_prefill")?,
+            moe_nvfp4_w13_swiglu_hmma_prefill_bm32: g("moe_nvfp4_w13_swiglu_hmma_prefill_bm32")?,
+            moe_nvfp4_w2_hmma_prefill_bm32_f16: g("moe_nvfp4_w2_hmma_prefill_bm32_f16")?,
+            moe_nvfp4_w13_swiglu_hmma_prefill: g("moe_nvfp4_w13_swiglu_hmma_prefill")?,
             moe_nvfp4_w2_hmma_prefill_f16: g("moe_nvfp4_w2_hmma_prefill_f16")?,
             moe_reduce_8_shared_p2p_f16: g("moe_reduce_8_shared_p2p_f16")?,
             gdn_conv1d_silu_f16: g("gdn_conv1d_silu_f16")?,
@@ -183,6 +200,7 @@ impl Sm70Kernels {
             qsa_indexer_prep_f16: g("qsa_indexer_prep_f16")?,
             qsa_update_raw_k_ring_f16: g("qsa_update_raw_k_ring_f16")?,
             qsa_indexer_score_f16: g("qsa_indexer_score_f16")?,
+            qsa_indexer_score_hmma_f16: g("qsa_indexer_score_hmma_f16")?,
             qsa_topk_groups_expand_i32: g("qsa_topk_groups_expand_i32")?,
             qsa_fp8_causal_flash_hmma_f16: g_carve100("qsa_fp8_causal_flash_hmma_f16")?,
             qsa_fp8_sparse_attn_hmma_f16: g_carve100("qsa_fp8_sparse_attn_hmma_f16")?,
@@ -237,6 +255,10 @@ impl Sm70Kernels {
         } else if m <= 16 && (k & 63) == 0 && n >= 512 {
             let gx = ((n + 15) / 16) as u32;
             unsafe { self.gemm_fp16_hmma_m16_bn16.launch((gx, 1, 1), (128, 1, 1), 9216, stream, &mut params) }
+        } else if m <= 32 || (m <= 128 && (((m + 63) / 64) * ((n + 63) / 64)) < 80) {
+            let gx = ((n + 31) / 32) as u32;
+            let gy = ((m + 31) / 32) as u32;
+            unsafe { self.gemm_fp16_hmma_32x32.launch((gx, gy, 1), (128, 1, 1), 10240, stream, &mut params) }
         } else if m <= 256 || n <= 1024 {
             let gx = ((n + 63) / 64) as u32;
             let gy = ((m + 63) / 64) as u32;
@@ -244,7 +266,7 @@ impl Sm70Kernels {
         } else {
             let gx = ((n + 127) / 128) as u32;
             let gy = ((m + 127) / 128) as u32;
-            unsafe { self.gemm_fp16_hmma_128x128_v2.launch((gx, gy, 1), (256, 1, 1), 34816, stream, &mut params) }
+            unsafe { self.gemm_fp16_hmma_128x128_v3.launch((gx, gy, 1), (256, 1, 1), 40960, stream, &mut params) }
         }
     }
 

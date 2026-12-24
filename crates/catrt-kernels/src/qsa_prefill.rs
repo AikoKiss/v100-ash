@@ -4,16 +4,21 @@
 
 use crate::sm70_intrinsics::*;
 
-/// Load 16 FP8 E4M3FN bytes -> dequant in registers (scaled by 2^-8) -> 2 x STS.128!
+/// Dequant 16 pre-loaded FP8 E4M3FN bytes (scaled by 2^-8) -> 2 x STS.128!
 #[inline(always)]
-unsafe fn deq_fp8_16_sts(src: *const u8, dst_off: u32) {
-    let ku = ldg_u4(src as *const u32);
+unsafe fn deq_fp8_u4_sts(ku: [u32; 4], dst_off: u32) {
     let a = deq_fp8x4_pow_neg8(ku[0]);
     let b = deq_fp8x4_pow_neg8(ku[1]);
     let c = deq_fp8x4_pow_neg8(ku[2]);
     let d = deq_fp8x4_pow_neg8(ku[3]);
     sts_u4(dst_off, [a[0], a[1], b[0], b[1]]);
     sts_u4(dst_off + 16, [c[0], c[1], d[0], d[1]]);
+}
+
+/// Load 16 FP8 E4M3FN bytes -> dequant in registers (scaled by 2^-8) -> 2 x STS.128!
+#[inline(always)]
+unsafe fn deq_fp8_16_sts(src: *const u8, dst_off: u32) {
+    deq_fp8_u4_sts(ldg_u4(src as *const u32), dst_off);
 }
 
 /// Pure-Rust SM70 HMMA.884 FP8 E4M3 Causal FlashAttention (`BQ=16, BKV=32`, 2 Q-heads/CTA)!
@@ -454,67 +459,46 @@ pub unsafe extern "ptx-kernel" fn qsa_fp8_sparse_attn_hmma_f16(
     let dst0 = s_kv + kv_t0 * STRIDE_B + d16 * 32;
     let dst1 = s_kv + kv_t1 * STRIDE_B + d16 * 32;
 
+    let resolve_k_tile = |jb_cur: i32, kv_t: u32| -> (bool, usize, [u32; 4]) {
+        let j = jb_cur + (kv_t as i32);
+        let kp = if j < topk_width { *idx_row.add(j as usize) } else { -1 };
+        if kp >= 0 && kp <= pos {
+            let kpu = kp as usize;
+            let (bidx, boff) = if bs == 4096 {
+                (kpu >> 12, kpu & 4095)
+            } else {
+                let mut q: u64;
+                core::arch::asm!("div.u64 {0}, {1}, {2};", out(reg64) q, in(reg64) kpu as u64, in(reg64) bs as u64, options(pure, nomem, nostack));
+                let qu = q as usize;
+                (qu, kpu - qu * bs)
+            };
+            let pblk_i = *bt_row.add(bidx);
+            if pblk_i >= 0 {
+                let off = ((pblk_i as usize) * bs + boff) * 256 + d_off;
+                return (true, off, ldg_u4(k_cache_fp8.add(off) as *const u32));
+            }
+        }
+        (false, 0usize, [0u32; 4])
+    };
+
+    // Prologue: load & dequant first K[32, 256] tile into s_kv
+    let (mut valid0, mut off0, mut k_raw0) = if topk_width > 0 { resolve_k_tile(0, kv_t0) } else { (false, 0, [0u32; 4]) };
+    let (mut valid1, mut off1, mut k_raw1) = if topk_width > 0 { resolve_k_tile(0, kv_t1) } else { (false, 0, [0u32; 4]) };
+    if topk_width > 0 {
+        if d16 == 0 {
+            sts_u32(s_valid + kv_t0 * 4, if valid0 { 1 } else { 0 });
+            sts_u32(s_valid + kv_t1 * 4, if valid1 { 1 } else { 0 });
+        }
+        if valid0 { deq_fp8_u4_sts(k_raw0, dst0); } else { sts_u4(dst0, [0u32; 4]); sts_u4(dst0 + 16, [0u32; 4]); }
+        if valid1 { deq_fp8_u4_sts(k_raw1, dst1); } else { sts_u4(dst1, [0u32; 4]); sts_u4(dst1 + 16, [0u32; 4]); }
+        bar_sync();
+    }
+
     let mut jb = 0i32;
     while jb < topk_width {
-        // Load K[32, 256] and cache valid + physical offsets for V!
-        let j0 = jb + (kv_t0 as i32);
-        let kp0 = if j0 < topk_width { *idx_row.add(j0 as usize) } else { -1 };
-        let valid0 = kp0 >= 0 && kp0 <= pos;
-        let mut off0 = 0usize;
-        if d16 == 0 { sts_u32(s_valid + kv_t0 * 4, if valid0 { 1 } else { 0 }); }
-        if valid0 {
-            let kpu = kp0 as usize;
-            let (bidx, boff) = if bs == 4096 {
-                (kpu >> 12, kpu & 4095)
-            } else {
-                let mut q: u64;
-                core::arch::asm!("div.u64 {0}, {1}, {2};", out(reg64) q, in(reg64) kpu as u64, in(reg64) bs as u64, options(pure, nomem, nostack));
-                let qu = q as usize;
-                (qu, kpu - qu * bs)
-            };
-            let pblk_i = *bt_row.add(bidx);
-            if pblk_i >= 0 {
-                off0 = ((pblk_i as usize) * bs + boff) * 256 + d_off;
-                deq_fp8_16_sts(k_cache_fp8.add(off0), dst0);
-            } else {
-                if d16 == 0 { sts_u32(s_valid + kv_t0 * 4, 0); }
-                sts_u4(dst0, [0u32; 4]);
-                sts_u4(dst0 + 16, [0u32; 4]);
-            }
-        } else {
-            sts_u4(dst0, [0u32; 4]);
-            sts_u4(dst0 + 16, [0u32; 4]);
-        }
-
-        let j1 = jb + (kv_t1 as i32);
-        let kp1 = if j1 < topk_width { *idx_row.add(j1 as usize) } else { -1 };
-        let valid1 = kp1 >= 0 && kp1 <= pos;
-        let mut off1 = 0usize;
-        if d16 == 0 { sts_u32(s_valid + kv_t1 * 4, if valid1 { 1 } else { 0 }); }
-        if valid1 {
-            let kpu = kp1 as usize;
-            let (bidx, boff) = if bs == 4096 {
-                (kpu >> 12, kpu & 4095)
-            } else {
-                let mut q: u64;
-                core::arch::asm!("div.u64 {0}, {1}, {2};", out(reg64) q, in(reg64) kpu as u64, in(reg64) bs as u64, options(pure, nomem, nostack));
-                let qu = q as usize;
-                (qu, kpu - qu * bs)
-            };
-            let pblk_i = *bt_row.add(bidx);
-            if pblk_i >= 0 {
-                off1 = ((pblk_i as usize) * bs + boff) * 256 + d_off;
-                deq_fp8_16_sts(k_cache_fp8.add(off1), dst1);
-            } else {
-                if d16 == 0 { sts_u32(s_valid + kv_t1 * 4, 0); }
-                sts_u4(dst1, [0u32; 4]);
-                sts_u4(dst1 + 16, [0u32; 4]);
-            }
-        } else {
-            sts_u4(dst1, [0u32; 4]);
-            sts_u4(dst1 + 16, [0u32; 4]);
-        }
-        bar_sync();
+        // Software-pipeline V[32, 256] HBM gather into 8 registers BEFORE Q@K^T + Softmax!
+        let v_raw0 = if valid0 { ldg_u4(v_cache_fp8.add(off0) as *const u32) } else { [0u32; 4] };
+        let v_raw1 = if valid1 { ldg_u4(v_cache_fp8.add(off1) as *const u32) } else { [0u32; 4] };
 
         // 1. Q[8, 256] @ K[32, 256]^T via 8-warp K-split HMMA.884 (two 8x16 tiles interleaved!)
         {
@@ -588,22 +572,31 @@ pub unsafe extern "ptx-kernel" fn qsa_fp8_sparse_attn_hmma_f16(
                 sts_f32(s_alpha + warp * 4, alpha);
             }
         }
-        bar_sync();
-
-        // 3. Load V[32, 256] into s_kv using cached off0/off1 (zero div/mod/block_table!)
+        // Note: all warps finished reading s_kv before bar_sync() after Q@K^T!
+        // Dequant already-arrived V[32, 256] directly into s_kv right now (eliminating 1 bar_sync() per tile!)
         if valid0 {
-            deq_fp8_16_sts(v_cache_fp8.add(off0), dst0);
+            deq_fp8_u4_sts(v_raw0, dst0);
         } else {
             sts_u4(dst0, [0u32; 4]);
             sts_u4(dst0 + 16, [0u32; 4]);
         }
         if valid1 {
-            deq_fp8_16_sts(v_cache_fp8.add(off1), dst1);
+            deq_fp8_u4_sts(v_raw1, dst1);
         } else {
             sts_u4(dst1, [0u32; 4]);
             sts_u4(dst1 + 16, [0u32; 4]);
         }
         bar_sync();
+
+        // Software-pipeline NEXT K[32, 256] HBM gather into 8 registers BEFORE P@V!
+        let jb_n = jb + 32;
+        let has_next = jb_n < topk_width;
+        if has_next {
+            let (v0n, o0n, k0n) = resolve_k_tile(jb_n, kv_t0);
+            let (v1n, o1n, k1n) = resolve_k_tile(jb_n, kv_t1);
+            valid0 = v0n; off0 = o0n; k_raw0 = k0n;
+            valid1 = v1n; off1 = o1n; k_raw1 = k1n;
+        }
 
         // 4. Rescale O & accumulate P[8, 32] @ V[32, 256] via LDS + HMMA.884 (row.row)!
         let a0 = lds_f32(s_alpha + r0 * 4);
@@ -622,8 +615,17 @@ pub unsafe extern "ptx-kernel" fn qsa_fp8_sparse_attn_hmma_f16(
             o_acc = mma_m8n8k4_row_row_f32(av[2], av[3], b1[0], b1[1], o_acc);
             kk += 8;
         }
-        bar_sync();
-        jb += 32;
+        if has_next {
+            bar_sync();
+            if d16 == 0 {
+                sts_u32(s_valid + kv_t0 * 4, if valid0 { 1 } else { 0 });
+                sts_u32(s_valid + kv_t1 * 4, if valid1 { 1 } else { 0 });
+            }
+            if valid0 { deq_fp8_u4_sts(k_raw0, dst0); } else { sts_u4(dst0, [0u32; 4]); sts_u4(dst0 + 16, [0u32; 4]); }
+            if valid1 { deq_fp8_u4_sts(k_raw1, dst1); } else { sts_u4(dst1, [0u32; 4]); sts_u4(dst1 + 16, [0u32; 4]); }
+            bar_sync();
+        }
+        jb = jb_n;
     }
 
     let l0 = lds_f32(s_l + r0 * 4);
@@ -650,5 +652,156 @@ pub unsafe extern "ptx-kernel" fn qsa_fp8_sparse_attn_hmma_f16(
         let g7 = fast_sigmoid(cvt_f16_to_f32(*gp.add(5)));
         *(op as *mut u32) = cvt_f32x2_to_f16x2(o_acc[2] * inv2 * g2, o_acc[3] * inv2 * g3);
         *(op.add(4) as *mut u32) = cvt_f32x2_to_f16x2(o_acc[6] * inv2 * g6, o_acc[7] * inv2 * g7);
+    }
+}
+
+/// Tensor-Core HMMA.884 QSA Indexer Score kernel (`BQ=16, BG=64, D=128`)!
+/// Loads `comp_k_cache` ONCE per 16 queries (16x less HBM traffic!) and computes all 4 heads via HMMA.884!
+/// Exact mathematical parity: `score[q, g] = sum_{h=0..3} relu(dot(iq[q, h], ck[g])) / sqrt(128)`.
+/// Grid: (ceil(max_g / 64), ceil(num_q / 16), 1), Block: (128, 1, 1), smem: 21760 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn qsa_indexer_score_hmma_f16(
+    iq: *const u16,            // [num_q, 4, 128] f16
+    comp_k_cache: *const u16,  // [num_blocks, comp_block_size, 128] f16
+    block_table: *const i32,   // [num_seqs, max_blocks_per_seq]
+    q_to_seq: *const i32,      // [num_q] (single sequence per tile in prefill)
+    q_num_groups: *const i32,  // [num_q]
+    scores_out: *mut f32,      // [num_q, max_groups]
+    num_q: i32,
+    comp_block_size: i32,      // 1024
+    max_blocks_per_seq: i32,
+    max_groups: i32,
+    active_max_g: i32,         // max visible groups across batch
+) {
+    let g0 = (ctaid_x() * 64) as i32;
+    let q0 = (ctaid_y() * 16) as i32;
+    if q0 >= num_q || g0 >= active_max_g || g0 >= max_groups || comp_block_size <= 0 {
+        return;
+    }
+
+    const STRIDE_B: u32 = 272; // 136 f16 * 2 B -> ZERO bank conflicts on STS.128 & LDS.128!
+    let sb = smem_base_u32();
+    let s_k = sb;                     // [64][136] f16 = 17408 B
+    let s_q = sb + 64 * STRIDE_B;     // [16][136] f16 =  4352 B (total = 21760 B)
+
+    let tid = tid_x();
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    let seq = if q_to_seq.is_null() { 0usize } else { (*q_to_seq.add(q0 as usize)).max(0) as usize };
+    let bt_row = block_table.add(seq * (max_blocks_per_seq as usize));
+    let cbs = comp_block_size as usize;
+
+    // 1. Load 64 compressed K groups ONCE for all 16 queries (8 u4 loads/thread -> 1024 u4 = 64*128 f16)!
+    let mut it = 0u32;
+    while it < 8 {
+        let idx = tid + it * 128;
+        let gr = idx >> 4;    // 0..63
+        let gc = idx & 15;    // 0..15 (each u4 = 8 f16)
+        let g = g0 + (gr as i32);
+        let dst = s_k + gr * STRIDE_B + gc * 16;
+        if g < active_max_g && g < max_groups {
+            let gu = g as usize;
+            let (bidx, boff) = if cbs == 1024 { (gu >> 10, gu & 1023) } else { (gu / cbs, gu % cbs) };
+            let pblk_i = *bt_row.add(bidx);
+            if pblk_i >= 0 {
+                let ptr = comp_k_cache.add(((pblk_i as usize) * cbs + boff) * 128 + ((gc * 8) as usize));
+                sts_u4(dst, ldg_u4(ptr as *const u32));
+            } else {
+                sts_u4(dst, [0u32; 4]);
+            }
+        } else {
+            sts_u4(dst, [0u32; 4]);
+        }
+        it += 1;
+    }
+
+    let qp_m = ((lane >> 2) & 1) * 8;
+    let qp_n = ((lane >> 3) & 1) * 8;
+    let group = lane >> 4;
+    let t = lane & 3;
+    let a_row = s_q + (qp_m + group * 4 + t) * STRIDE_B;
+    let b_row = s_k + (warp * 16 + qp_n + group * 4 + t) * STRIDE_B;
+
+    let mut tot = [0.0f32; 8];
+
+    // 2. Stream all 4 indexer Q heads, accumulating relu(dot) directly in registers!
+    let mut h = 0usize;
+    while h < 4 {
+        let mut iq_it = 0u32;
+        while iq_it < 2 {
+            let idx = tid + iq_it * 128;
+            let qr = idx >> 4; // 0..15
+            let qc = idx & 15; // 0..15
+            let qi = q0 + (qr as i32);
+            let qv = if qi < num_q {
+                ldg_u4(iq.add(((qi as usize) * 4 + h) * 128 + ((qc * 8) as usize)) as *const u32)
+            } else {
+                [0u32; 4]
+            };
+            sts_u4(s_q + qr * STRIDE_B + qc * 16, qv);
+            iq_it += 1;
+        }
+        bar_sync();
+
+        let mut acc = [0.0f32; 8];
+        let mut kk_b = 0u32;
+        while kk_b < 256 {
+            let av = lds_u4(a_row + kk_b);
+            let bv = lds_u4(b_row + kk_b);
+            acc = mma_m8n8k4_row_col_f32(av[0], av[1], bv[0], bv[1], acc);
+            acc = mma_m8n8k4_row_col_f32(av[2], av[3], bv[2], bv[3], acc);
+            kk_b += 16;
+        }
+        if acc[0] > 0.0f32 { tot[0] += acc[0]; }
+        if acc[1] > 0.0f32 { tot[1] += acc[1]; }
+        if acc[2] > 0.0f32 { tot[2] += acc[2]; }
+        if acc[3] > 0.0f32 { tot[3] += acc[3]; }
+        if acc[4] > 0.0f32 { tot[4] += acc[4]; }
+        if acc[5] > 0.0f32 { tot[5] += acc[5]; }
+        if acc[6] > 0.0f32 { tot[6] += acc[6]; }
+        if acc[7] > 0.0f32 { tot[7] += acc[7]; }
+        bar_sync();
+        h += 1;
+    }
+
+    // 3. Scale by 1/sqrt(128) and store with exact causal mask!
+    const INV_SQRT128: f32 = 0.08838834764831845f32;
+    let r0 = q0 + ((qp_m + group * 4 + (t & 1)) as i32);
+    let r1 = r0 + 2;
+    let c0 = g0 + ((warp * 16 + qp_n + (t & 2)) as i32);
+    let c4 = c0 + 4;
+    let mg_u = max_groups as usize;
+
+    if r0 < num_q {
+        let vis0 = *q_num_groups.add(r0 as usize);
+        let row_out = scores_out.add((r0 as usize) * mg_u);
+        if c0 < active_max_g && c0 < max_groups {
+            *row_out.add(c0 as usize) = if c0 < vis0 { tot[0] * INV_SQRT128 } else { -1.0e30f32 };
+        }
+        if c0 + 1 < active_max_g && c0 + 1 < max_groups {
+            *row_out.add((c0 + 1) as usize) = if c0 + 1 < vis0 { tot[1] * INV_SQRT128 } else { -1.0e30f32 };
+        }
+        if c4 < active_max_g && c4 < max_groups {
+            *row_out.add(c4 as usize) = if c4 < vis0 { tot[4] * INV_SQRT128 } else { -1.0e30f32 };
+        }
+        if c4 + 1 < active_max_g && c4 + 1 < max_groups {
+            *row_out.add((c4 + 1) as usize) = if c4 + 1 < vis0 { tot[5] * INV_SQRT128 } else { -1.0e30f32 };
+        }
+    }
+    if r1 < num_q {
+        let vis1 = *q_num_groups.add(r1 as usize);
+        let row_out = scores_out.add((r1 as usize) * mg_u);
+        if c0 < active_max_g && c0 < max_groups {
+            *row_out.add(c0 as usize) = if c0 < vis1 { tot[2] * INV_SQRT128 } else { -1.0e30f32 };
+        }
+        if c0 + 1 < active_max_g && c0 + 1 < max_groups {
+            *row_out.add((c0 + 1) as usize) = if c0 + 1 < vis1 { tot[3] * INV_SQRT128 } else { -1.0e30f32 };
+        }
+        if c4 < active_max_g && c4 < max_groups {
+            *row_out.add(c4 as usize) = if c4 < vis1 { tot[6] * INV_SQRT128 } else { -1.0e30f32 };
+        }
+        if c4 + 1 < active_max_g && c4 + 1 < max_groups {
+            *row_out.add((c4 + 1) as usize) = if c4 + 1 < vis1 { tot[7] * INV_SQRT128 } else { -1.0e30f32 };
+        }
     }
 }

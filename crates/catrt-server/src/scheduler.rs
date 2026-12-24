@@ -1379,6 +1379,10 @@ pub fn run_engine_loop(
     } else {
         None
     };
+    match eng.warmup_prefill_m8_graphs() {
+        Ok(()) => eprintln!("[scheduler] Small-M prefill CUDA graphs pre-captured (m=1..=8, greedy+sampled!)"),
+        Err(e) => eprintln!("[scheduler] WARNING: small-M prefill graph warmup failed ({e})"),
+    }
 
     let mut active: Vec<ActiveSeq> = Vec::new();
     let mut pending: VecDeque<GenRequest> = VecDeque::new();
@@ -1458,21 +1462,23 @@ pub fn run_engine_loop(
                 && pt_len + spec_k + 1 < 131072
                 && req.max_tokens > 1;
 
-            let admit_res = (|| -> Result<(SampleOutcome, [i32; 32], [i32; 2], bool, HashMap<i32, u32>, FastRng), String> {
+            let admit_res = (|| -> Result<(SampleOutcome, [i32; 32], [i32; 2], bool, Option<catrt_model::engine::PendingDFlashPush>, HashMap<i32, u32>, FastRng), String> {
                 let mut token_counts = HashMap::new();
                 if req.params.has_penalties() {
                     for &t in &req.prompt_tokens { *token_counts.entry(t).or_insert(0) += 1; }
                 }
                 let mut rng = FastRng::from_opt(req.params.seed);
 
-                // Clean fast prefill WITH full-prompt DFlash2 aux capture, prefix_hint & disconnect cancellation!
-                let (arg, bt, _, prev_ctx, df_ready) = eng.prefill_with_cache_hint(
+                // Clean fast prefill WITH full-prompt DFlash2 aux capture, prefix_hint, disconnect cancellation,
+                // and deferred final DFlash2 context KV push (first token emitted BEFORE DFlash2 KV push!).
+                let (arg, bt, _, prev_ctx, df_ready, pending_df) = eng.prefill_with_cache_deferred(
                     slot,
                     &req.prompt_tokens,
                     is_greedy_fast,
                     !is_greedy_fast,
                     use_df_admit,
                     req.prefix_hint,
+                    true,
                     || req.tx.is_closed(),
                 )?;
                 let outcome = if is_greedy_fast {
@@ -1482,11 +1488,11 @@ pub fn run_engine_loop(
                     let r1s = &eng.r1.lm_logits_host.as_slice()[..VOCAB_LOCAL];
                     sample_from_tp2_logits(r0s, r1s, &req.params, &token_counts, &mut rng)
                 };
-                Ok((outcome, bt, prev_ctx, use_df_admit && df_ready, token_counts, rng))
+                Ok((outcome, bt, prev_ctx, use_df_admit && df_ready, pending_df, token_counts, rng))
             })();
 
             match admit_res {
-                Ok((outcome, bt, prev_ctx, can_df, mut token_counts, rng)) => {
+                Ok((outcome, bt, prev_ctx, can_df, pending_df, mut token_counts, rng)) => {
                     let first_tok = outcome.token;
                     if req.params.has_penalties() {
                         *token_counts.entry(first_tok).or_insert(0) += 1;
@@ -1516,6 +1522,17 @@ pub fn run_engine_loop(
                     if seq.emitted >= seq.req.max_tokens {
                         finish_seq(&mut eng, seq, "length");
                     } else {
+                        if let Err(e) = eng.flush_pending_dflash_push(pending_df) {
+                            eng.release_blocks(&seq.block_table);
+                            let _ = seq.req.tx.send(EngineEvent::Done {
+                                finish_reason: "stop".to_string(),
+                                prompt_tokens: pt_len,
+                                completion_tokens: seq.emitted,
+                                prompt_logprobs: None,
+                                error: Some(e),
+                            });
+                            continue;
+                        }
                         active.push(seq);
                     }
                 }

@@ -33,6 +33,76 @@ pub unsafe extern "ptx-kernel" fn hc_embed_init_f16(
     }
 }
 
+/// Gather local sharded token embeddings `[M, 2048]` ONLY (4x smaller PCIe transfer than `[M, 8192]`!).
+/// Grid: (M, 1, 1), Block: (256, 1, 1).
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn hc_embed_local_f16(
+    embed_table: *const u32, // [V_local, 1024] u32 (= 2048 f16)
+    token_ids: *const i32,   // [M]
+    local_out: *mut u32,     // [M, 1024] u32 (= [M, 2048] f16)
+    peer_out: *mut u32,      // optional peer P2P mirror [M, 1024] u32 (or null)
+    m: i32,
+    vocab_start: i32,
+    vocab_local: i32,
+) {
+    let row = ctaid_x() as i32;
+    let tid = tid_x() as usize;
+    if row >= m {
+        return;
+    }
+    let tok = *token_ids.add(row as usize) - vocab_start;
+    let vals = if tok >= 0 && tok < vocab_local {
+        ldg_u4(embed_table.add((tok as usize) * 1024 + tid * 4))
+    } else {
+        [0u32; 4]
+    };
+    let off = (row as usize) * 1024 + tid * 4;
+    stg_u4(local_out.add(off), vals);
+    if !peer_out.is_null() {
+        stwt_u4(peer_out.add(off), vals);
+    }
+}
+
+/// Wait on TP=2 peer embedding `[M, 2048]`, sum local + peer, and broadcast to all 4 HC streams `[M, 8192]`!
+/// Grid: (M, 1, 1), Block: (256, 1, 1).
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn hc_embed_add_broadcast_p2p_f16(
+    local_in: *const u32,   // [M, 1024] u32
+    peer_in: *const u32,    // [M, 1024] u32
+    hc_out: *mut u32,       // [M, 4096] u32 (= [M, 4, 2048] f16)
+    peer_flag: *const u32,
+    expected_seq: u32,
+    m: i32,
+) {
+    if tid_x() == 0 && !peer_flag.is_null() {
+        while (ld_volatile_u32(peer_flag).wrapping_sub(expected_seq) as i16) < 0 {}
+    }
+    bar_sync();
+    let row = ctaid_x() as i32;
+    if row >= m {
+        return;
+    }
+    let tid = tid_x() as usize;
+    let in_off = (row as usize) * 1024 + tid * 4;
+    let a = ldg_u4(local_in.add(in_off));
+    let b = ldcg_u4(peer_in.add(in_off));
+    let (a0, a1) = cvt_f16x2_to_f32x2(a[0]); let (b0, b1) = cvt_f16x2_to_f32x2(b[0]);
+    let (a2, a3) = cvt_f16x2_to_f32x2(a[1]); let (b2, b3) = cvt_f16x2_to_f32x2(b[1]);
+    let (a4, a5) = cvt_f16x2_to_f32x2(a[2]); let (b4, b5) = cvt_f16x2_to_f32x2(b[2]);
+    let (a6, a7) = cvt_f16x2_to_f32x2(a[3]); let (b6, b7) = cvt_f16x2_to_f32x2(b[3]);
+    let sum = [
+        cvt_f32x2_to_f16x2(a0 + b0, a1 + b1),
+        cvt_f32x2_to_f16x2(a2 + b2, a3 + b3),
+        cvt_f32x2_to_f16x2(a4 + b4, a5 + b5),
+        cvt_f32x2_to_f16x2(a6 + b6, a7 + b7),
+    ];
+    let out_base = (row as usize) * 4096 + tid * 4;
+    stg_u4(hc_out.add(out_base), sum);
+    stg_u4(hc_out.add(out_base + 1024), sum);
+    stg_u4(hc_out.add(out_base + 2048), sum);
+    stg_u4(hc_out.add(out_base + 3072), sum);
+}
+
 /// GroupedGemmaRMSNorm on `[M, 4, 2048]`.
 /// Grid: (M, 4, 1), Block: (256, 1, 1), smem: 32 bytes.
 #[unsafe(no_mangle)]
@@ -114,7 +184,7 @@ pub unsafe extern "ptx-kernel" fn hc_combine_rms_norm_p2p_f16(
 
     if !peer_flag.is_null() {
         if tid == 0 {
-            while (ld_volatile_u32(peer_flag).wrapping_sub(expected_seq) as i32) < 0 {}
+            while (ld_volatile_u32(peer_flag).wrapping_sub(expected_seq) as i16) < 0 {}
         }
         bar_sync();
     }
@@ -445,6 +515,396 @@ pub unsafe extern "ptx-kernel" fn hc_down_reduce_silu_inj_f16(
         *down_out.add(row * 256 + col) = cvt_f32_to_f16(fast_silu(v));
     } else if !inj_out.is_null() {
         *inj_out.add(row * 4 + (col - 256)) = cvt_f32_to_f16(2.0f32 * fast_sigmoid(v));
+    }
+}
+
+/// Fused Prefill `hc_rms_norm` + 4-col `w_inj` partial dot-product while `xn` is hot in registers!
+/// Avoids reading `xn_buf` (`33.5 MB` at `M=2048`) for `w_inj` and eliminates the 20% wasted `ctaid_x=4` tile!
+/// `w_inj` is `[4, 8192]` f16 (`64 KiB`, 100% L2-resident!); writes `[M, 4, 4]` f32 `inj_part` if non-null.
+/// Grid: (M, 4, 1), Block: (256, 1, 1), smem: 128 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn hc_rms_norm_inj_f16(
+    x: *const u32,        // [M, 4096] u32 (= 8192 f16)
+    w: *const u32,        // [4096] u32
+    out: *mut u32,        // [M, 4096] u32
+    w_inj: *const u32,    // [4, 4096] u32 (or null)
+    inj_part: *mut f32,   // [M, 4, 4] f32 (or null)
+    m: i32,
+    eps: f32,
+) {
+    let row = ctaid_x() as i32;
+    let stream = ctaid_y() as usize;
+    let tid = tid_x() as usize;
+    if row >= m {
+        return;
+    }
+    let smem = dyn_smem_ptr() as *mut f32; // [32] f32 = 128 B
+    let off = (row as usize) * 4096 + stream * 1024 + tid * 4;
+    let xv = ldg_u4(x.add(off));
+    let wv = ldg_u4(w.add(stream * 1024 + tid * 4));
+
+    let (x0, x1) = cvt_f16x2_to_f32x2(xv[0]);
+    let (x2, x3) = cvt_f16x2_to_f32x2(xv[1]);
+    let (x4, x5) = cvt_f16x2_to_f32x2(xv[2]);
+    let (x6, x7) = cvt_f16x2_to_f32x2(xv[3]);
+
+    let mut ss = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3 + x4 * x4 + x5 * x5 + x6 * x6 + x7 * x7;
+    ss = warp_reduce_sum(ss);
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    if lane == 0 { *smem.add(warp) = ss; }
+    bar_sync();
+    if warp == 0 {
+        let mut total = if lane < 8 { *smem.add(lane) } else { 0.0f32 };
+        total = warp_reduce_sum(total);
+        if lane == 0 { *smem = rsqrt_f32(total * (1.0f32 / 2048.0f32) + eps); }
+    }
+    bar_sync();
+    let inv_rms = *smem;
+
+    let (w0, w1) = cvt_f16x2_to_f32x2(wv[0]);
+    let (w2, w3) = cvt_f16x2_to_f32x2(wv[1]);
+    let (w4, w5) = cvt_f16x2_to_f32x2(wv[2]);
+    let (w6, w7) = cvt_f16x2_to_f32x2(wv[3]);
+
+    let yv = [
+        cvt_f32x2_to_f16x2(x0 * inv_rms * (1.0f32 + w0), x1 * inv_rms * (1.0f32 + w1)),
+        cvt_f32x2_to_f16x2(x2 * inv_rms * (1.0f32 + w2), x3 * inv_rms * (1.0f32 + w3)),
+        cvt_f32x2_to_f16x2(x4 * inv_rms * (1.0f32 + w4), x5 * inv_rms * (1.0f32 + w5)),
+        cvt_f32x2_to_f16x2(x6 * inv_rms * (1.0f32 + w6), x7 * inv_rms * (1.0f32 + w7)),
+    ];
+    stg_u4(out.add(off), yv);
+
+    if !w_inj.is_null() && !inj_part.is_null() {
+        let col_off = stream * 1024 + tid * 4;
+        let d0 = warp_reduce_sum(dot8_u4_f32_exact(yv, ldg_u4(w_inj.add(0 * 4096 + col_off)), 0.0f32));
+        let d1 = warp_reduce_sum(dot8_u4_f32_exact(yv, ldg_u4(w_inj.add(1 * 4096 + col_off)), 0.0f32));
+        let d2 = warp_reduce_sum(dot8_u4_f32_exact(yv, ldg_u4(w_inj.add(2 * 4096 + col_off)), 0.0f32));
+        let d3 = warp_reduce_sum(dot8_u4_f32_exact(yv, ldg_u4(w_inj.add(3 * 4096 + col_off)), 0.0f32));
+        bar_sync();
+        if lane == 0 {
+            *smem.add(0 * 8 + warp) = d0;
+            *smem.add(1 * 8 + warp) = d1;
+            *smem.add(2 * 8 + warp) = d2;
+            *smem.add(3 * 8 + warp) = d3;
+        }
+        bar_sync();
+        if warp < 4 {
+            let mut v = if lane < 8 { *smem.add(warp * 8 + lane) } else { 0.0f32 };
+            v = warp_reduce_sum(v);
+            if lane == 0 {
+                *inj_part.add((row as usize) * 16 + stream * 4 + warp) = v;
+            }
+        }
+    }
+}
+
+/// Fused Prefill `hc_combine_rms_norm_p2p` + 4-col `w_inj` partial dot-product while `xn` is hot in registers!
+/// Grid: (M, 4, 1), Block: (256, 1, 1), smem: 128 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn hc_combine_rms_norm_inj_p2p_f16(
+    h_io: *mut u32,
+    xn_out: *mut u32,
+    local_blk: *const u32,
+    peer_blk: *const u32,
+    inj: *const u16,
+    norm_w: *const u32,
+    w_inj: *const u32,    // [4, 4096] u32 (or null)
+    inj_part: *mut f32,   // [M, 4, 4] f32 (or null)
+    peer_flag: *const u32,
+    expected_seq: u32,
+    m: i32,
+    eps: f32,
+) {
+    let row = ctaid_x() as i32;
+    let stream = ctaid_y() as usize;
+    let tid = tid_x() as usize;
+    if row >= m {
+        return;
+    }
+    if !peer_flag.is_null() {
+        if tid == 0 {
+            while (ld_volatile_u32(peer_flag).wrapping_sub(expected_seq) as i16) < 0 {}
+        }
+        bar_sync();
+    }
+
+    let h_off = (row as usize) * 4096 + stream * 1024 + tid * 4;
+    let b_off = (row as usize) * 1024 + tid * 4;
+    let hv = ldg_u4(h_io.add(h_off));
+    let lv = ldg_u4(local_blk.add(b_off));
+    let pv = if !peer_blk.is_null() { ldcg_u4(peer_blk.add(b_off)) } else { [0u32; 4] };
+    let inj_s = cvt_f16_to_f32(*inj.add((row as usize) * 4 + stream));
+
+    let (h0, h1) = cvt_f16x2_to_f32x2(hv[0]); let (l0, l1) = cvt_f16x2_to_f32x2(lv[0]); let (p0, p1) = cvt_f16x2_to_f32x2(pv[0]);
+    let (h2, h3) = cvt_f16x2_to_f32x2(hv[1]); let (l2, l3) = cvt_f16x2_to_f32x2(lv[1]); let (p2, p3) = cvt_f16x2_to_f32x2(pv[1]);
+    let (h4, h5) = cvt_f16x2_to_f32x2(hv[2]); let (l4, l5) = cvt_f16x2_to_f32x2(lv[2]); let (p4, p5) = cvt_f16x2_to_f32x2(pv[2]);
+    let (h6, h7) = cvt_f16x2_to_f32x2(hv[3]); let (l6, l7) = cvt_f16x2_to_f32x2(lv[3]); let (p6, p7) = cvt_f16x2_to_f32x2(pv[3]);
+
+    let nh0 = cvt_f32x2_to_f16x2(h0 + inj_s * (l0 + p0), h1 + inj_s * (l1 + p1));
+    let nh1 = cvt_f32x2_to_f16x2(h2 + inj_s * (l2 + p2), h3 + inj_s * (l3 + p3));
+    let nh2 = cvt_f32x2_to_f16x2(h4 + inj_s * (l4 + p4), h5 + inj_s * (l5 + p5));
+    let nh3 = cvt_f32x2_to_f16x2(h6 + inj_s * (l6 + p6), h7 + inj_s * (l7 + p7));
+    stg_u4(h_io.add(h_off), [nh0, nh1, nh2, nh3]);
+
+    if xn_out.is_null() {
+        return;
+    }
+
+    let smem = dyn_smem_ptr() as *mut f32;
+    let wv = ldg_u4(norm_w.add(stream * 1024 + tid * 4));
+    let (r0, r1) = cvt_f16x2_to_f32x2(nh0);
+    let (r2, r3) = cvt_f16x2_to_f32x2(nh1);
+    let (r4, r5) = cvt_f16x2_to_f32x2(nh2);
+    let (r6, r7) = cvt_f16x2_to_f32x2(nh3);
+
+    let mut ss = r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3 + r4 * r4 + r5 * r5 + r6 * r6 + r7 * r7;
+    ss = warp_reduce_sum(ss);
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    if lane == 0 { *smem.add(warp) = ss; }
+    bar_sync();
+    if warp == 0 {
+        let mut total = if lane < 8 { *smem.add(lane) } else { 0.0f32 };
+        total = warp_reduce_sum(total);
+        if lane == 0 { *smem = rsqrt_f32(total * (1.0f32 / 2048.0f32) + eps); }
+    }
+    bar_sync();
+    let inv_rms = *smem;
+
+    let (w0, w1) = cvt_f16x2_to_f32x2(wv[0]);
+    let (w2, w3) = cvt_f16x2_to_f32x2(wv[1]);
+    let (w4, w5) = cvt_f16x2_to_f32x2(wv[2]);
+    let (w6, w7) = cvt_f16x2_to_f32x2(wv[3]);
+
+    let yv = [
+        cvt_f32x2_to_f16x2(r0 * inv_rms * (1.0f32 + w0), r1 * inv_rms * (1.0f32 + w1)),
+        cvt_f32x2_to_f16x2(r2 * inv_rms * (1.0f32 + w2), r3 * inv_rms * (1.0f32 + w3)),
+        cvt_f32x2_to_f16x2(r4 * inv_rms * (1.0f32 + w4), r5 * inv_rms * (1.0f32 + w5)),
+        cvt_f32x2_to_f16x2(r6 * inv_rms * (1.0f32 + w6), r7 * inv_rms * (1.0f32 + w7)),
+    ];
+    stg_u4(xn_out.add(h_off), yv);
+
+    if !w_inj.is_null() && !inj_part.is_null() {
+        let col_off = stream * 1024 + tid * 4;
+        let d0 = warp_reduce_sum(dot8_u4_f32_exact(yv, ldg_u4(w_inj.add(0 * 4096 + col_off)), 0.0f32));
+        let d1 = warp_reduce_sum(dot8_u4_f32_exact(yv, ldg_u4(w_inj.add(1 * 4096 + col_off)), 0.0f32));
+        let d2 = warp_reduce_sum(dot8_u4_f32_exact(yv, ldg_u4(w_inj.add(2 * 4096 + col_off)), 0.0f32));
+        let d3 = warp_reduce_sum(dot8_u4_f32_exact(yv, ldg_u4(w_inj.add(3 * 4096 + col_off)), 0.0f32));
+        bar_sync();
+        if lane == 0 {
+            *smem.add(0 * 8 + warp) = d0;
+            *smem.add(1 * 8 + warp) = d1;
+            *smem.add(2 * 8 + warp) = d2;
+            *smem.add(3 * 8 + warp) = d3;
+        }
+        bar_sync();
+        if warp < 4 {
+            let mut v = if lane < 8 { *smem.add(warp * 8 + lane) } else { 0.0f32 };
+            v = warp_reduce_sum(v);
+            if lane == 0 {
+                *inj_part.add((row as usize) * 16 + stream * 4 + warp) = v;
+            }
+        }
+    }
+}
+
+/// 1-Launch Fused HC Down-Projection + FP16-Round * 0.25 + SiLU + Injection Partial Reduction (`N=256, K=8192`)!
+/// `BM=64, BN=128, BK=32`, M-major `Grid: (ceil(M/64), 2, 1)` + streaming `ldcs_u4` on `xn` so each
+/// `2.0 MiB` half of `w_down` stays 100% L2-pinned! Reads `xn` ONLY 2x (vs 3-5x before!), 2 CTAs/SM!
+/// Grid: (ceil(M / 64), 2, 1), Block: (256, 1, 1), smem: 30720 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn hc_down_silu_hmma_64x128(
+    xn: *const u16,       // [M, 8192] f16
+    w_down: *const u16,   // [256, 8192] f16
+    down_out: *mut u16,   // [M, 256] f16
+    inj_part: *const f32, // [M, 4, 4] f32 (or null)
+    inj_out: *mut u16,    // [M, 4] f16 (or null)
+    m: i32,
+) {
+    const STRIDE_B: u32 = 80;
+    const SA_STAGE_B: u32 = 64 * STRIDE_B;  //  5120 B
+    const SB_STAGE_B: u32 = 128 * STRIDE_B; // 10240 B
+
+    let sb = smem_base_u32();
+    let as0 = sb;
+    let bs0 = sb + SA_STAGE_B;
+    let as1 = sb + SA_STAGE_B + SB_STAGE_B;
+    let bs1 = sb + 2 * SA_STAGE_B + SB_STAGE_B;
+
+    let m_u = m as usize;
+    let block_m = (ctaid_x() as usize) * 64;
+    let block_n = (ctaid_y() as usize) * 128;
+    if block_m >= m_u || block_n >= 256 {
+        return;
+    }
+
+    let tid = tid_x();
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    let warp_m = (warp >> 2) * 32; // 0, 32
+    let warp_n = (warp & 3) * 32;  // 0, 32, 64, 96
+
+    let qp_m = ((lane >> 2) & 1) * 8;
+    let qp_n = ((lane >> 3) & 1) * 8;
+    let group = lane >> 4;
+    let t = lane & 3;
+    let a_row0 = (warp_m + qp_m + group * 4 + t) * STRIDE_B;
+    let a_row1 = a_row0 + 16 * STRIDE_B;
+    let b_row0 = (warp_n + qp_n + group * 4 + t) * STRIDE_B;
+    let b_row1 = b_row0 + 16 * STRIDE_B;
+
+    let mut acc00 = [0.0f32; 8]; let mut acc01 = [0.0f32; 8];
+    let mut acc10 = [0.0f32; 8]; let mut acc11 = [0.0f32; 8];
+
+    let ar = tid >> 2;        // 0..63
+    let ac = (tid & 3) * 8;
+    let st_a = ar * STRIDE_B + ac * 2;
+    let gm_a = block_m + (ar as usize);
+    let mut ap = if gm_a < m_u { xn.add(gm_a * 8192 + (ac as usize)) } else { core::ptr::null() };
+
+    let st_b0 = ar * STRIDE_B + ac * 2;
+    let st_b1 = (ar + 64) * STRIDE_B + ac * 2;
+    let mut bp0 = w_down.add((block_n + (ar as usize)) * 8192 + (ac as usize));
+    let mut bp1 = bp0.add(64 * 8192);
+
+    sts_u4(as0 + st_a, if !ap.is_null() { ldcs_u4(ap as *const u32) } else { [0u32; 4] });
+    sts_u4(bs0 + st_b0, ldg_u4(bp0 as *const u32));
+    sts_u4(bs0 + st_b1, ldg_u4(bp1 as *const u32));
+    bar_sync();
+
+    let mut stage = 0u32;
+    let mut k0 = 0usize;
+    while k0 < 8192 {
+        let (cur_a, cur_b, nxt_a, nxt_b) = if stage == 0 { (as0, bs0, as1, bs1) } else { (as1, bs1, as0, bs0) };
+        let k_next = k0 + 32;
+        let has_next = k_next < 8192;
+        let mut pa = [0u32; 4]; let mut pb0 = [0u32; 4]; let mut pb1 = [0u32; 4];
+        if has_next {
+            if !ap.is_null() { ap = ap.add(32); pa = ldcs_u4(ap as *const u32); }
+            bp0 = bp0.add(32); bp1 = bp1.add(32);
+            pb0 = ldg_u4(bp0 as *const u32);
+            pb1 = ldg_u4(bp1 as *const u32);
+        }
+        let mut kb_b = 0u32;
+        while kb_b < 64 {
+            let b0 = lds_u4(cur_b + b_row0 + kb_b);
+            let b1 = lds_u4(cur_b + b_row1 + kb_b);
+            let a0 = lds_u4(cur_a + a_row0 + kb_b);
+            let a1 = lds_u4(cur_a + a_row1 + kb_b);
+            acc00 = mma_m8n8k4_row_col_f32(a0[0], a0[1], b0[0], b0[1], acc00);
+            acc01 = mma_m8n8k4_row_col_f32(a0[0], a0[1], b1[0], b1[1], acc01);
+            acc10 = mma_m8n8k4_row_col_f32(a1[0], a1[1], b0[0], b0[1], acc10);
+            acc11 = mma_m8n8k4_row_col_f32(a1[0], a1[1], b1[0], b1[1], acc11);
+            acc00 = mma_m8n8k4_row_col_f32(a0[2], a0[3], b0[2], b0[3], acc00);
+            acc01 = mma_m8n8k4_row_col_f32(a0[2], a0[3], b1[2], b1[3], acc01);
+            acc10 = mma_m8n8k4_row_col_f32(a1[2], a1[3], b0[2], b0[3], acc10);
+            acc11 = mma_m8n8k4_row_col_f32(a1[2], a1[3], b1[2], b1[3], acc11);
+            kb_b += 16;
+        }
+        if has_next {
+            sts_u4(nxt_a + st_a, pa);
+            sts_u4(nxt_b + st_b0, pb0);
+            sts_u4(nxt_b + st_b1, pb1);
+            bar_sync();
+        }
+        stage ^= 1;
+        k0 = k_next;
+    }
+
+    // Fused exact FP16-rounded * 0.25 + SiLU epilogue via s_out[64][136] f16 (17408 B <= 30720 B)!
+    bar_sync();
+    const SO_B: u32 = 272;
+    let r_base = group * 4 + (t & 1);
+    let c_base = t & 2;
+    #[inline(always)]
+    unsafe fn silu_h(v: f32) -> f32 {
+        fast_silu(cvt_f16_to_f32(cvt_f32_to_f16(v)) * 0.25f32)
+    }
+    let st_tile = |acc: [f32; 8], rm: u32, cn: u32| {
+        let r0 = rm + r_base; let r1 = r0 + 2;
+        let c0 = (cn + c_base) * 2;
+        sts_u32(sb + r0 * SO_B + c0, cvt_f32x2_to_f16x2(silu_h(acc[0]), silu_h(acc[1])));
+        sts_u32(sb + r0 * SO_B + c0 + 8, cvt_f32x2_to_f16x2(silu_h(acc[4]), silu_h(acc[5])));
+        sts_u32(sb + r1 * SO_B + c0, cvt_f32x2_to_f16x2(silu_h(acc[2]), silu_h(acc[3])));
+        sts_u32(sb + r1 * SO_B + c0 + 8, cvt_f32x2_to_f16x2(silu_h(acc[6]), silu_h(acc[7])));
+    };
+    st_tile(acc00, warp_m + qp_m, warp_n + qp_n);
+    st_tile(acc01, warp_m + qp_m, warp_n + 16 + qp_n);
+    st_tile(acc10, warp_m + 16 + qp_m, warp_n + qp_n);
+    st_tile(acc11, warp_m + 16 + qp_m, warp_n + 16 + qp_n);
+    bar_sync();
+
+    let oc = (tid & 15) * 8;
+    let gn = block_n + (oc as usize);
+    let mut step = 0u32;
+    while step < 4 {
+        let r = (tid >> 4) + step * 16;
+        let gm = block_m + (r as usize);
+        if gm < m_u {
+            let v = lds_u4(sb + r * SO_B + oc * 2);
+            stg_u4((down_out as *mut u32).add((gm * 256 + gn) >> 1), v);
+        }
+        step += 1;
+    }
+
+    if ctaid_y() == 0 && !inj_part.is_null() && !inj_out.is_null() {
+        let r = (tid >> 2) as usize; // 0..63
+        let c = (tid & 3) as usize;  // 0..3
+        let gm = block_m + r;
+        if gm < m_u {
+            let base = gm * 16 + c;
+            let sum = *inj_part.add(base)
+                + *inj_part.add(base + 4)
+                + *inj_part.add(base + 8)
+                + *inj_part.add(base + 12);
+            let v = cvt_f16_to_f32(cvt_f32_to_f16(sum)) * 0.25f32;
+            *inj_out.add(gm * 4 + c) = cvt_f32_to_f16(2.0f32 * fast_sigmoid(v));
+        }
+    }
+}
+
+/// Fused Split-K Reduction for exact `N = 256` HC down-proj + `inj_part[M, 4, 4]` -> `inj_out[M, 4]`.
+/// Grid: (M, 1, 1), Block: (288, 1, 1).
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn hc_down_reduce_silu_inj_part_f16(
+    split_in: *const f32, // [k_splits, M, 256]
+    down_out: *mut u16,   // [M, 256]
+    inj_part: *const f32, // [M, 4, 4] (or null)
+    inj_out: *mut u16,    // [M, 4] (or null)
+    m: i32,
+    k_splits: i32,
+) {
+    if m <= 0 || k_splits <= 0 {
+        return;
+    }
+    let row = ctaid_x() as usize;
+    let col = tid_x() as usize;
+    let m_u = m as usize;
+    if row >= m_u {
+        return;
+    }
+    if col < 256 {
+        let stride = m_u * 256;
+        let ks = k_splits as usize;
+        let off = row * 256 + col;
+        let mut sum = 0.0f32;
+        let mut s = 0usize;
+        while s < ks {
+            sum += *split_in.add(s * stride + off);
+            s += 1;
+        }
+        let v = cvt_f16_to_f32(cvt_f32_to_f16(sum)) * 0.25f32;
+        *down_out.add(off) = cvt_f32_to_f16(fast_silu(v));
+    } else if col < 260 && !inj_part.is_null() && !inj_out.is_null() {
+        let c = col - 256;
+        let base = row * 16 + c;
+        let sum = *inj_part.add(base)
+            + *inj_part.add(base + 4)
+            + *inj_part.add(base + 8)
+            + *inj_part.add(base + 12);
+        let v = cvt_f16_to_f32(cvt_f32_to_f16(sum)) * 0.25f32;
+        *inj_out.add(row * 4 + c) = cvt_f32_to_f16(2.0f32 * fast_sigmoid(v));
     }
 }
 

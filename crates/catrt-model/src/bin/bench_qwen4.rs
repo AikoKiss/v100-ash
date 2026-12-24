@@ -75,6 +75,7 @@ fn main() -> Result<(), String> {
     let do_non_causal = args.iter().any(|a| a == "--non-causal");
     let do_prefill = args.iter().any(|a| a == "--bench-prefill");
     let do_prof_prefill = args.iter().any(|a| a == "--profile-prefill");
+    let do_prof_ttft = args.iter().any(|a| a == "--profile-ttft");
     let do_test_4c = args.iter().any(|a| a == "--test-4c");
     let num_blocks = if do_test_4c { 64 } else { 16 };
     let mut eng = Tp2Engine::load(model_dir, cubin, num_blocks)?;
@@ -205,6 +206,37 @@ fn main() -> Result<(), String> {
             "  tok/s={:.1} (vLLM=192.7) | TTFT={:.2} ms | mean_al={:.3} | tgt={:.2} dft={:.2} cmt={:.2} ms | unique={}/{}",
             st.tok_per_s, st.ttft_ms, st.mean_al, st.avg_target_ms, st.avg_draft_ms, st.avg_commit_ms, uniq.len(), toks.len()
         );
+        return Ok(());
+    }
+
+    if do_prof_ttft {
+        // 1. Small-M eager vs CUDA graph (M=1, 8)
+        for &m in &[1i32, 8] {
+            let g_ms = eng.bench_graph_m(m, 20)?;
+            println!("\n=== Small-M CUDA Graph M={m}: {:.3} ms ===", g_ms);
+            eng.profile_phases_m(m, 5)?;
+        }
+        // 2. Prefill chunk profiles across full prompt-length spectrum (warmed once)
+        let p_warm: Vec<i32> = (0..64).map(|i| p3_chat[i % p3_chat.len()]).collect();
+        eng.reset()?;
+        let _ = eng.prefill_tokens(&p_warm, 0, [EOS_TOKEN_ID, EOS_TOKEN_ID])?;
+        for &(m_len, start_p) in &[
+            (16usize, 0i32),
+            (32, 0),
+            (64, 0),
+            (64, 4096),
+            (64, 8192),
+            (128, 0),
+            (256, 0),
+            (512, 0),
+            (1024, 0),
+            (2048, 0),
+            (512, 7680),
+        ] {
+            let p: Vec<i32> = (0..m_len).map(|i| p3_chat[i % p3_chat.len()]).collect();
+            eng.reset()?;
+            eng.profile_prefill_chunk(&p, start_p)?;
+        }
         return Ok(());
     }
 

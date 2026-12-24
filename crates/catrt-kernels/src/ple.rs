@@ -311,17 +311,19 @@ pub unsafe extern "ptx-kernel" fn ple_dilated_conv_add_f16(
 /// Grid: (t_len, 4, 1), Block: (256, 1, 1) -> 4 * 256 * 8 = 8192 channels per token!
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn ple_dilated_conv_add_prefill_f16(
-    conv_in: *const u16,       // [T, 8192] f16
-    gv_in: *const u32,         // [T, 4096] u32 (= 8192 f16)
+    conv_in: *const u16,       // [T_total, 8192] f16
+    gv_in: *const u32,         // [T_total, 4096] u32 (= 8192 f16)
     conv_w: *const u32,        // [8192, 2] u32 (= [8192, 4] f16)
     conv_state_ro: *const u16, // [8192, 9] f16 (read-only initial state for this sequence slot)
-    h_io: *mut u32,            // [T, 4096] u32 (adds gv + conv_out)
+    h_io: *mut u32,            // [T_total, 4096] u32 (adds gv + conv_out)
     t_len: i32,
+    row_off: i32,
 ) {
-    let t = ctaid_x() as i32;
-    if t >= t_len {
+    let local_t = ctaid_x() as i32;
+    if local_t >= t_len {
         return;
     }
+    let t = row_off + local_t;
     let ch0 = (ctaid_y() as usize) * 2048 + (tid_x() as usize) * 8;
     let tu = t as usize;
     let u32_off = tu * 4096 + (ch0 >> 1);

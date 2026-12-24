@@ -53,6 +53,13 @@ pub unsafe fn nctaid_x() -> u32 {
 }
 
 #[inline(always)]
+pub unsafe fn nctaid_y() -> u32 {
+    let v: u32;
+    asm!("mov.u32 {}, %nctaid.y;", out(reg32) v, options(pure, nomem, nostack));
+    v
+}
+
+#[inline(always)]
 pub unsafe fn lane_id() -> u32 {
     let v: u32;
     asm!("mov.u32 {}, %laneid;", out(reg32) v, options(pure, nomem, nostack));

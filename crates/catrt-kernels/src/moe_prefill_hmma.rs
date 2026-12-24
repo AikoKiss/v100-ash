@@ -130,8 +130,10 @@ pub unsafe extern "ptx-kernel" fn moe_plan_tiles_prefill_bm16(
     plan_tiles_parallel::<16>(offsets, perm, tile_exp, tile_start, tile_count, num_tiles, sorted_tok, total_slots);
 }
 
-/// Double-buffered Pure-Rust SM70 HMMA.884 NVFP4 QPN2 W13 + SwiGLU prefill (`BM=64, BN_half=32, BK=32`).
-/// Grid: (max_tiles, I_local / 32, 1), Block: (128, 1, 1), smem: 20480 bytes.
+/// Double-buffered Pure-Rust SM70 HMMA.884 NVFP4 QPN2 W13 + SwiGLU prefill (`BM=64, BN_half=64, BK=32`).
+/// 8 warps = `2M x 4N` (each warp `32M x 16N` gate + `32M x 16N` up, `Grid.y = I_local / 64` -> HALF the CTAs & 2x fewer A reads!).
+/// 256 threads cooperatively dequant 64 gate + 64 up rows (each thread loads 16 nibbles = `ldg_u2`) + `lds_u4` inner loop.
+/// Grid: (max_tiles, I_local / 64, 1), Block: (256, 1, 1), smem: 30720 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill(
     x: *const u16,
@@ -153,8 +155,9 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill(
     }
     const STRIDE_B: u32 = 80;
     const SA_STAGE_B: u32 = 64 * STRIDE_B; // 5120 B
-    const SB_STAGE_B: u32 = 32 * STRIDE_B; // 2560 B
+    const SB_STAGE_B: u32 = 64 * STRIDE_B; // 5120 B
 
+    // Double-buffered SMEM (2 * (5120 + 5120 + 5120) = 30720 B -> 2 CTAs/SM fits in 64 KiB, keeping 64 KiB L1!):
     let sb = smem_base_u32();
     let sa0 = sb;
     let sa1 = sb + SA_STAGE_B;
@@ -166,35 +169,30 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill(
     let e = *tile_exp.add(t_idx as usize) as usize;
     let m_start = *tile_start.add(t_idx as usize) as usize;
     let rows = *tile_count.add(t_idx as usize) as usize;
-    let n_half = ctaid_y() as usize;
+    let n_blk64 = ctaid_y() as usize;
     let tid = tid_x();
     let warp = tid >> 5;
     let lane = tid & 31;
 
     let nb_total = (i_local as usize) >> 4;
-    let nb0 = n_half * 2;
+    let nb0 = n_blk64 * 4;
     let il_u = i_local as usize;
 
-    let ar0 = tid >> 2;
-    let ar1 = ar0 + 32;
+    // A loader: 256 threads load 64 rows x 4 u4 chunks (1 u4 per thread!)
+    let ar = tid >> 2;
     let ac8 = (tid & 3) * 8;
-    let a_st_off0 = ar0 * STRIDE_B + ac8 * 2;
-    let a_st_off1 = ar1 * STRIDE_B + ac8 * 2;
-    let a_row_ptr0 = if (ar0 as usize) < rows {
-        x.add((*sorted_tok.add(m_start + (ar0 as usize)) as usize) * 2048 + (ac8 as usize))
-    } else {
-        core::ptr::null()
-    };
-    let a_row_ptr1 = if (ar1 as usize) < rows {
-        x.add((*sorted_tok.add(m_start + (ar1 as usize)) as usize) * 2048 + (ac8 as usize))
+    let a_st_off = ar * STRIDE_B + ac8 * 2;
+    let a_row_ptr = if (ar as usize) < rows {
+        x.add((*sorted_tok.add(m_start + (ar as usize)) as usize) * 2048 + (ac8 as usize))
     } else {
         core::ptr::null()
     };
 
+    // B loader: 256 threads = 64 gate rows x 2 halves + 64 up rows x 2 halves
     let b_row_id = tid >> 1;
     let b_hi = tid & 1;
-    let is_up = b_row_id >= 32;
-    let local_n = b_row_id & 31;
+    let is_up = b_row_id >= 64;
+    let local_n = b_row_id & 63;
     let n_blk = nb0 + ((local_n as usize) >> 4);
     let r16 = (local_n as usize) & 15;
     let tile_idx = e * nb_total + n_blk;
@@ -202,8 +200,9 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill(
     let s_base = (if is_up { up_scales } else { gate_scales }).add(tile_idx * 64 * 16 + r16);
     let b_st_off = local_n * STRIDE_B + b_hi * 32;
 
-    let warp_m = (warp >> 1) * 32;
-    let warp_n = (warp & 1) * 16;
+    // 8 warps = 2M x 4N -> each warp covers 32M x 16N (ag0/ag1, au0/au1)
+    let warp_m = (warp >> 2) * 32;
+    let warp_n = (warp & 3) * 16;
     let qp_m = ((lane >> 2) & 1) * 8;
     let qp_n = ((lane >> 3) & 1) * 8;
     let group = lane >> 4;
@@ -218,10 +217,8 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill(
     let mut au1 = [0.0f32; 8];
 
     {
-        let av0 = if !a_row_ptr0.is_null() { ldg_u4(a_row_ptr0 as *const u32) } else { [0u32; 4] };
-        let av1 = if !a_row_ptr1.is_null() { ldg_u4(a_row_ptr1 as *const u32) } else { [0u32; 4] };
-        sts_u4(sa0 + a_st_off0, av0);
-        sts_u4(sa0 + a_st_off1, av1);
+        let av = if !a_row_ptr.is_null() { ldg_u4(a_row_ptr as *const u32) } else { [0u32; 4] };
+        sts_u4(sa0 + a_st_off, av);
         let cv = ldg_u2(c_base);
         let sw = *s_base;
         let sh = if b_hi == 0 { sw & 0xFFFF } else { sw >> 16 };
@@ -241,33 +238,34 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill(
         let kb_n = kb + 1;
         let has_next = kb_n < 64;
 
-        let mut av0_n = [0u32; 4];
-        let mut av1_n = [0u32; 4];
+        let mut av_n = [0u32; 4];
         let mut cv_n = [0u32; 2];
         let mut sw_n = 0u32;
         if has_next {
-            if !a_row_ptr0.is_null() { av0_n = ldg_u4(a_row_ptr0.add(kb_n * 32) as *const u32); }
-            if !a_row_ptr1.is_null() { av1_n = ldg_u4(a_row_ptr1.add(kb_n * 32) as *const u32); }
+            if !a_row_ptr.is_null() { av_n = ldg_u4(a_row_ptr.add(kb_n * 32) as *const u32); }
             cv_n = ldg_u2(c_base.add(kb_n * 64));
             sw_n = *s_base.add(kb_n * 16);
         }
 
         let mut kk_b = 0u32;
         while kk_b < 64 {
-            let a0 = lds_u2(ca + a_row_b0 + kk_b);
-            let a1 = lds_u2(ca + a_row_b1 + kk_b);
-            let gv = lds_u2(cbg + b_row_b + kk_b);
-            let uv = lds_u2(cbu + b_row_b + kk_b);
+            let a0 = lds_u4(ca + a_row_b0 + kk_b);
+            let a1 = lds_u4(ca + a_row_b1 + kk_b);
+            let gv = lds_u4(cbg + b_row_b + kk_b);
+            let uv = lds_u4(cbu + b_row_b + kk_b);
             ag0 = mma_m8n8k4_row_col_f32(a0[0], a0[1], gv[0], gv[1], ag0);
             au0 = mma_m8n8k4_row_col_f32(a0[0], a0[1], uv[0], uv[1], au0);
             ag1 = mma_m8n8k4_row_col_f32(a1[0], a1[1], gv[0], gv[1], ag1);
             au1 = mma_m8n8k4_row_col_f32(a1[0], a1[1], uv[0], uv[1], au1);
-            kk_b += 8;
+            ag0 = mma_m8n8k4_row_col_f32(a0[2], a0[3], gv[2], gv[3], ag0);
+            au0 = mma_m8n8k4_row_col_f32(a0[2], a0[3], uv[2], uv[3], au0);
+            ag1 = mma_m8n8k4_row_col_f32(a1[2], a1[3], gv[2], gv[3], ag1);
+            au1 = mma_m8n8k4_row_col_f32(a1[2], a1[3], uv[2], uv[3], au1);
+            kk_b += 16;
         }
 
         if has_next {
-            sts_u4(na + a_st_off0, av0_n);
-            sts_u4(na + a_st_off1, av1_n);
+            sts_u4(na + a_st_off, av_n);
             let sh = if b_hi == 0 { sw_n & 0xFFFF } else { sw_n >> 16 };
             let dst_b = (if is_up { nbu } else { nbg }) + b_st_off;
             deq_e2m1_16_sts(cv_n[0], cv_n[1], sh | (sh << 16), dst_b);
@@ -277,7 +275,7 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill(
         kb = kb_n;
     }
 
-    let c0 = n_half * 32 + ((warp_n + qp_n + (t & 2)) as usize);
+    let c0 = n_blk64 * 64 + ((warp_n + qp_n + (t & 2)) as usize);
     let c4 = c0 + 4;
     let store_pair = |ag: [f32; 8], au: [f32; 8], rm: usize| {
         let r0 = rm + ((qp_m + group * 4 + (t & 1)) as usize);
@@ -404,15 +402,19 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_f16(
 
         let mut kk_b = 0u32;
         while kk_b < 64 {
-            let a0 = lds_u2(ca + a_row_b0 + kk_b);
-            let a1 = lds_u2(ca + a_row_b1 + kk_b);
-            let b0 = lds_u2(cb + b_row_b0 + kk_b);
-            let b1 = lds_u2(cb + b_row_b1 + kk_b);
+            let a0 = lds_u4(ca + a_row_b0 + kk_b);
+            let a1 = lds_u4(ca + a_row_b1 + kk_b);
+            let b0 = lds_u4(cb + b_row_b0 + kk_b);
+            let b1 = lds_u4(cb + b_row_b1 + kk_b);
             acc00 = mma_m8n8k4_row_col_f32(a0[0], a0[1], b0[0], b0[1], acc00);
             acc01 = mma_m8n8k4_row_col_f32(a0[0], a0[1], b1[0], b1[1], acc01);
             acc10 = mma_m8n8k4_row_col_f32(a1[0], a1[1], b0[0], b0[1], acc10);
             acc11 = mma_m8n8k4_row_col_f32(a1[0], a1[1], b1[0], b1[1], acc11);
-            kk_b += 8;
+            acc00 = mma_m8n8k4_row_col_f32(a0[2], a0[3], b0[2], b0[3], acc00);
+            acc01 = mma_m8n8k4_row_col_f32(a0[2], a0[3], b1[2], b1[3], acc01);
+            acc10 = mma_m8n8k4_row_col_f32(a1[2], a1[3], b0[2], b0[3], acc10);
+            acc11 = mma_m8n8k4_row_col_f32(a1[2], a1[3], b1[2], b1[3], acc11);
+            kk_b += 16;
         }
 
         if has_next {
@@ -514,8 +516,9 @@ pub unsafe extern "ptx-kernel" fn moe_reduce_8_shared_p2p_f16(
     }
 }
 
-/// Double-buffered Pure-Rust SM70 HMMA.884 NVFP4 QPN2 W13 + SwiGLU prefill (`BM=32, BN_half=32, BK=32`).
-/// Grid: (max_tiles, I_local / 32, 1), Block: (128, 1, 1), smem: 15360 bytes.
+/// Double-buffered Pure-Rust SM70 HMMA.884 NVFP4 QPN2 W13 + SwiGLU prefill (`BM=32, BN_half=64, BK=32`).
+/// 8 warps = `2M x 4N` (each warp `16M x 16N` gate + `16M x 16N` up, `Grid.y = I_local / 64` -> HALF the CTAs & 2x fewer A reads!).
+/// Grid: (max_tiles, I_local / 64, 1), Block: (256, 1, 1), smem: 25600 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill_bm32(
     x: *const u16,
@@ -537,8 +540,9 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill_bm32(
     }
     const STRIDE_B: u32 = 80;
     const SA_STAGE_B: u32 = 32 * STRIDE_B; // 2560 B
-    const SB_STAGE_B: u32 = 32 * STRIDE_B; // 2560 B
+    const SB_STAGE_B: u32 = 64 * STRIDE_B; // 5120 B
 
+    // Double-buffered SMEM (2 * (2560 + 5120 + 5120) = 25600 B -> 2 CTAs/SM fits in 64 KiB, keeping 64 KiB L1!):
     let sb = smem_base_u32();
     let sa0 = sb;
     let sa1 = sb + SA_STAGE_B;
@@ -550,19 +554,20 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill_bm32(
     let e = *tile_exp.add(t_idx as usize) as usize;
     let m_start = *tile_start.add(t_idx as usize) as usize;
     let rows = *tile_count.add(t_idx as usize) as usize;
-    let n_half = ctaid_y() as usize;
+    let n_blk64 = ctaid_y() as usize;
     let tid = tid_x();
     let warp = tid >> 5;
     let lane = tid & 31;
 
     let nb_total = (i_local as usize) >> 4;
-    let nb0 = n_half * 2;
+    let nb0 = n_blk64 * 4;
     let il_u = i_local as usize;
 
+    let load_a = tid < 128;
     let ar0 = tid >> 2;
     let ac8 = (tid & 3) * 8;
     let a_st_off = ar0 * STRIDE_B + ac8 * 2;
-    let a_row_ptr = if (ar0 as usize) < rows {
+    let a_row_ptr = if load_a && (ar0 as usize) < rows {
         x.add((*sorted_tok.add(m_start + (ar0 as usize)) as usize) * 2048 + (ac8 as usize))
     } else {
         core::ptr::null()
@@ -570,8 +575,8 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill_bm32(
 
     let b_row_id = tid >> 1;
     let b_hi = tid & 1;
-    let is_up = b_row_id >= 32;
-    let local_n = b_row_id & 31;
+    let is_up = b_row_id >= 64;
+    let local_n = b_row_id & 63;
     let n_blk = nb0 + ((local_n as usize) >> 4);
     let r16 = (local_n as usize) & 15;
     let tile_idx = e * nb_total + n_blk;
@@ -579,8 +584,8 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill_bm32(
     let s_base = (if is_up { up_scales } else { gate_scales }).add(tile_idx * 64 * 16 + r16);
     let b_st_off = local_n * STRIDE_B + b_hi * 32;
 
-    let warp_m = (warp >> 1) * 16;
-    let warp_n = (warp & 1) * 16;
+    let warp_m = (warp >> 2) * 16;
+    let warp_n = (warp & 3) * 16;
     let qp_m = ((lane >> 2) & 1) * 8;
     let qp_n = ((lane >> 3) & 1) * 8;
     let group = lane >> 4;
@@ -592,8 +597,10 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill_bm32(
     let mut au0 = [0.0f32; 8];
 
     {
-        let av = if !a_row_ptr.is_null() { ldg_u4(a_row_ptr as *const u32) } else { [0u32; 4] };
-        sts_u4(sa0 + a_st_off, av);
+        if load_a {
+            let av = if !a_row_ptr.is_null() { ldg_u4(a_row_ptr as *const u32) } else { [0u32; 4] };
+            sts_u4(sa0 + a_st_off, av);
+        }
         let cv = ldg_u2(c_base);
         let sw = *s_base;
         let sh = if b_hi == 0 { sw & 0xFFFF } else { sw >> 16 };
@@ -624,16 +631,18 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill_bm32(
 
         let mut kk_b = 0u32;
         while kk_b < 64 {
-            let a0 = lds_u2(ca + a_row_b + kk_b);
-            let gv = lds_u2(cbg + b_row_b + kk_b);
-            let uv = lds_u2(cbu + b_row_b + kk_b);
+            let a0 = lds_u4(ca + a_row_b + kk_b);
+            let gv = lds_u4(cbg + b_row_b + kk_b);
+            let uv = lds_u4(cbu + b_row_b + kk_b);
             ag0 = mma_m8n8k4_row_col_f32(a0[0], a0[1], gv[0], gv[1], ag0);
             au0 = mma_m8n8k4_row_col_f32(a0[0], a0[1], uv[0], uv[1], au0);
-            kk_b += 8;
+            ag0 = mma_m8n8k4_row_col_f32(a0[2], a0[3], gv[2], gv[3], ag0);
+            au0 = mma_m8n8k4_row_col_f32(a0[2], a0[3], uv[2], uv[3], au0);
+            kk_b += 16;
         }
 
         if has_next {
-            sts_u4(na + a_st_off, av_n);
+            if load_a { sts_u4(na + a_st_off, av_n); }
             let sh = if b_hi == 0 { sw_n & 0xFFFF } else { sw_n >> 16 };
             let dst_b = (if is_up { nbu } else { nbg }) + b_st_off;
             deq_e2m1_16_sts(cv_n[0], cv_n[1], sh | (sh << 16), dst_b);
@@ -643,7 +652,7 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill_bm32(
         kb = kb_n;
     }
 
-    let c0 = n_half * 32 + ((warp_n + qp_n + (t & 2)) as usize);
+    let c0 = n_blk64 * 64 + ((warp_n + qp_n + (t & 2)) as usize);
     let c4 = c0 + 4;
     let r0 = (warp_m as usize) + ((qp_m + group * 4 + (t & 1)) as usize);
     let r1 = r0 + 2;
@@ -766,12 +775,14 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_bm32_f16(
 
         let mut kk_b = 0u32;
         while kk_b < 64 {
-            let a0 = lds_u2(ca + a_row_b + kk_b);
-            let b0 = lds_u2(cb + b_row_b0 + kk_b);
-            let b1 = lds_u2(cb + b_row_b1 + kk_b);
+            let a0 = lds_u4(ca + a_row_b + kk_b);
+            let b0 = lds_u4(cb + b_row_b0 + kk_b);
+            let b1 = lds_u4(cb + b_row_b1 + kk_b);
             acc00 = mma_m8n8k4_row_col_f32(a0[0], a0[1], b0[0], b0[1], acc00);
             acc01 = mma_m8n8k4_row_col_f32(a0[0], a0[1], b1[0], b1[1], acc01);
-            kk_b += 8;
+            acc00 = mma_m8n8k4_row_col_f32(a0[2], a0[3], b0[2], b0[3], acc00);
+            acc01 = mma_m8n8k4_row_col_f32(a0[2], a0[3], b1[2], b1[3], acc01);
+            kk_b += 16;
         }
 
         if has_next {
@@ -932,12 +943,14 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill_bm16(
 
         let mut kk_b = 0u32;
         while kk_b < 64 {
-            let a0 = lds_u2(ca + a_row_b + kk_b);
-            let gv = lds_u2(cbg + b_row_b + kk_b);
-            let uv = lds_u2(cbu + b_row_b + kk_b);
+            let a0 = lds_u4(ca + a_row_b + kk_b);
+            let gv = lds_u4(cbg + b_row_b + kk_b);
+            let uv = lds_u4(cbu + b_row_b + kk_b);
             ag0 = mma_m8n8k4_row_col_f32(a0[0], a0[1], gv[0], gv[1], ag0);
             au0 = mma_m8n8k4_row_col_f32(a0[0], a0[1], uv[0], uv[1], au0);
-            kk_b += 8;
+            ag0 = mma_m8n8k4_row_col_f32(a0[2], a0[3], gv[2], gv[3], ag0);
+            au0 = mma_m8n8k4_row_col_f32(a0[2], a0[3], uv[2], uv[3], au0);
+            kk_b += 16;
         }
 
         if has_next {
@@ -1079,12 +1092,14 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_bm16_f16(
 
         let mut kk_b = 0u32;
         while kk_b < 64 {
-            let a0 = lds_u2(ca + a_row_b + kk_b);
-            let b0 = lds_u2(cb + b_row_b0 + kk_b);
-            let b1 = lds_u2(cb + b_row_b1 + kk_b);
+            let a0 = lds_u4(ca + a_row_b + kk_b);
+            let b0 = lds_u4(cb + b_row_b0 + kk_b);
+            let b1 = lds_u4(cb + b_row_b1 + kk_b);
             acc00 = mma_m8n8k4_row_col_f32(a0[0], a0[1], b0[0], b0[1], acc00);
             acc01 = mma_m8n8k4_row_col_f32(a0[0], a0[1], b1[0], b1[1], acc01);
-            kk_b += 8;
+            acc00 = mma_m8n8k4_row_col_f32(a0[2], a0[3], b0[2], b0[3], acc00);
+            acc01 = mma_m8n8k4_row_col_f32(a0[2], a0[3], b1[2], b1[3], acc01);
+            kk_b += 16;
         }
 
         if has_next {

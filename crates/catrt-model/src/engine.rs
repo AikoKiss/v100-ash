@@ -21,14 +21,15 @@ pub struct RankScratch {
     pub hc_down: DeviceBuf,     // [MAX_T, 260] f16
     pub hc_down_raw: DeviceBuf, // [MAX_T, 260] f16 (prefill GEMM output)
     pub inj_buf: DeviceBuf,     // [MAX_T, 4] f16
+    pub inj_part_f32: DeviceBuf,// [MAX_T, 4, 4] f32 (128 KB)
     pub blk_in: DeviceBuf,      // [MAX_T, 2048] f16
     pub blk_out: DeviceBuf,     // [MAX_T, 2048] f16
 
     // P2P receive buffers (written directly by peer GPU over PCIe Gen3 x16!)
     // 4-slot ring for peer_recv_blk prevents GPU0 step seq+1 overwriting GPU1 step seq before read!
-    pub peer_recv_hc: DeviceBuf,  // 2 x [MAX_T, 8192] f16
     pub peer_recv_blk: DeviceBuf, // 4 x [MAX_T, 2048] f16
     pub peer_flag: DeviceBuf,     // [1] u32 (monotonic seq written by peer!)
+    pub p2p_seq_table: DeviceBuf, // [65536] u32 = [0..65535] for zero-SM Copy-Engine P2P signaling!
     pub hc_down_part: DeviceBuf,  // [4, 33, 8, 8] f32
     pub hc_down_cnt: DeviceBuf,   // [33] u32 (self-resetting)
     pub peer_arg_val: DeviceBuf,  // [8] f32
@@ -183,11 +184,17 @@ impl RankScratch {
             hc_down: a(MAX_BATCH_TOKENS * 260 * 2)?,
             hc_down_raw: a(MAX_BATCH_TOKENS * 260 * 2)?,
             inj_buf: a(MAX_BATCH_TOKENS * 4 * 2)?,
+            inj_part_f32: a(MAX_BATCH_TOKENS * 16 * 4)?,
             blk_in: a(MAX_BATCH_TOKENS * H_DIM * 2)?,
             blk_out: a(MAX_BATCH_TOKENS * H_DIM * 2)?,
-            peer_recv_hc: a(2 * MAX_BATCH_TOKENS * HC_DIM * 2)?,
             peer_recv_blk: a(4 * MAX_BATCH_TOKENS * H_DIM * 2)?,
             peer_flag: a(4)?,
+            p2p_seq_table: {
+                let v: Vec<u32> = (0..65536u32).collect();
+                let b = DeviceBuf::alloc(65536 * 4)?;
+                b.copy_from_host(&v)?;
+                b
+            },
             hc_down_part: a(4 * 33 * 8 * 8 * 4)?,
             hc_down_cnt: a(33 * 4)?,
             peer_arg_val: a(8 * 4)?,
@@ -302,10 +309,12 @@ impl RankScratch {
 pub struct RankState {
     pub rank: usize,
     pub stream: CudaStream,
+    pub p2p_stream: CudaStream,
+    pub p2p_ev: [CudaEvent; 4],
+    pub p2p_done_ev: CudaEvent,
     pub kernels: Sm70Kernels,
     pub weights: RankWeights,
     pub scratch: RankScratch,
-    pub peer_recv_hc_ptr: CUdeviceptr,
     pub peer_recv_blk_ptr: CUdeviceptr,
     pub peer_flag_ptr: CUdeviceptr,
     pub peer_arg_val_ptr: CUdeviceptr,
@@ -321,6 +330,7 @@ pub struct RankState {
     pub lm_cvals_host: PinnedBuf<f32>,
     pub out_tok_host: PinnedBuf<i32>,
     pub batch_graphs: HashMap<(usize, bool, bool), CudaGraphExec>,
+    pub prefill_m8_graphs: HashMap<(i32, bool, bool, bool), CudaGraphExec>,
     // Keep ctx LAST so stream/kernels/weights/scratch drop while context is still alive!
     pub ctx: CudaContext,
 }
@@ -338,30 +348,33 @@ impl RankState {
         ((seq as usize) & 3) * MAX_BATCH_TOKENS * H_DIM * 2
     }
 
-    #[inline]
-    fn hc_slot_off(seq: u32) -> usize {
-        ((seq as usize) & 1) * MAX_BATCH_TOKENS * HC_DIM * 2
-    }
-
-    /// Emit all kernels for a single forward pass of `m` tokens (1 sequence, `m` consecutive tokens!).
-    /// Requires `m <= 8` for this fastpath.
+    /// 1-launch GPU zero of hybrid recurrent/conv state for `slot` (replaces 71 sequential `cuMemsetD8Async` calls!).
     pub fn reset_slot(&self, slot: usize, stream: &CudaStream) -> Result<(), String> {
-        let d = catrt_cuda::driver()?;
-        let ple_bytes = HC_DIM * 9 * 2;
-        let gdn_c_bytes = GDN_QKV_LOCAL * 3 * 2;
-        let gdn_s_bytes = GDN_HV_LOCAL * GDN_D * GDN_D * 4;
-        let rk_bytes = 4 * 128 * 2;
-        unsafe {
-            catrt_cuda::check((d.cuMemsetD8Async)(self.scratch.ple_conv_state.ptr + (slot * ple_bytes) as u64, 0, ple_bytes, stream.raw), "zero ple slot")?;
-            for i in 0..30 {
-                catrt_cuda::check((d.cuMemsetD8Async)(self.scratch.gdn_conv_states[i].ptr + (slot * gdn_c_bytes) as u64, 0, gdn_c_bytes, stream.raw), "zero gdn conv slot")?;
-                catrt_cuda::check((d.cuMemsetD8Async)(self.scratch.gdn_ssm_states[i].ptr + (slot * gdn_s_bytes) as u64, 0, gdn_s_bytes, stream.raw), "zero gdn ssm slot")?;
-            }
-            for i in 0..10 {
-                catrt_cuda::check((d.cuMemsetD8Async)(self.scratch.qsa_raw_k_rings[i].ptr + (slot * rk_bytes) as u64, 0, rk_bytes, stream.raw), "zero qsa ring slot")?;
-            }
-        }
-        Ok(())
+        let mut ssm_sc = self.scratch.gdn_ssm_dst_ptrs.ptr;
+        let mut ssm_pl: CUdeviceptr = 0;
+        let mut cnv_sc = self.scratch.gdn_conv_dst_ptrs.ptr;
+        let mut cnv_pl: CUdeviceptr = 0;
+        let mut rwk_sc = self.scratch.qsa_rawk_dst_ptrs.ptr;
+        let mut rwk_pl: CUdeviceptr = 0;
+        let mut ple_sc = self.scratch.ple_conv_state.ptr;
+        let mut ple_pl: CUdeviceptr = 0;
+        let mut s_slot = slot as i32;
+        let mut p_idx = 0i32;
+        let mut mode = 2i32;
+        let mut params = [
+            &mut ssm_sc as *mut _ as *mut c_void,
+            &mut ssm_pl as *mut _ as *mut c_void,
+            &mut cnv_sc as *mut _ as *mut c_void,
+            &mut cnv_pl as *mut _ as *mut c_void,
+            &mut rwk_sc as *mut _ as *mut c_void,
+            &mut rwk_pl as *mut _ as *mut c_void,
+            &mut ple_sc as *mut _ as *mut c_void,
+            &mut ple_pl as *mut _ as *mut c_void,
+            &mut s_slot as *mut _ as *mut c_void,
+            &mut p_idx as *mut _ as *mut c_void,
+            &mut mode as *mut _ as *mut c_void,
+        ];
+        unsafe { self.kernels.prefix_state_copy_kernel.launch((528, 1, 1), (256, 1, 1), 0, stream, &mut params) }
     }
 
     pub fn enqueue_forward_m8(
@@ -428,39 +441,39 @@ impl RankState {
         let mut gdn_idx = 0usize;
         let mut qsa_idx = 0usize;
 
-        // 1. Embed Init + TP=2 P2P AllReduce into h_buf (2-slot ring!)
+        // 1. Embed Init + 4x-smaller [M, 2048] TP=2 P2P AllReduce + Broadcast into h_buf!
         seq = seq.wrapping_add(1);
-        let hc_off = Self::hc_slot_off(seq);
+        let blk_off = Self::blk_slot_off(seq);
         {
             let mut tbl = w.embed_w.ptr;
             let mut tids = sc.tok_ids.ptr;
-            let mut hout = sc.h_buf.ptr;
-            let mut pout = self.peer_recv_hc_ptr + hc_off as u64;
+            let mut lout = sc.blk_out.ptr;
+            let mut pout = self.peer_recv_blk_ptr + blk_off as u64;
             let mut mm = m;
             let mut vs = w.vocab_start as i32;
             let mut vl = VOCAB_LOCAL as i32;
             let mut params = [
                 &mut tbl as *mut _ as *mut c_void, &mut tids as *mut _ as *mut c_void,
-                &mut hout as *mut _ as *mut c_void, &mut pout as *mut _ as *mut c_void,
+                &mut lout as *mut _ as *mut c_void, &mut pout as *mut _ as *mut c_void,
                 &mut mm as *mut _ as *mut c_void, &mut vs as *mut _ as *mut c_void,
                 &mut vl as *mut _ as *mut c_void,
             ];
-            unsafe { k.hc_embed_init_f16.launch((m as u32, 4, 1), (256, 1, 1), 0, s, &mut params)?; }
+            unsafe { k.hc_embed_local_f16.launch((m as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
         }
         k.p2p_signal(s, self.peer_flag_ptr, seq)?;
         {
-            let mut lio = sc.h_buf.ptr;
-            let mut pin = sc.peer_recv_hc.ptr + hc_off as u64;
+            let mut lin = sc.blk_out.ptr;
+            let mut pin = sc.peer_recv_blk.ptr + blk_off as u64;
+            let mut hout = sc.h_buf.ptr;
             let mut pf = sc.peer_flag.ptr;
             let mut es = seq;
-            let mut tu4 = m * (HC_DIM as i32 / 8);
+            let mut mm = m;
             let mut params = [
-                &mut lio as *mut _ as *mut c_void, &mut pin as *mut _ as *mut c_void,
-                &mut pf as *mut _ as *mut c_void, &mut es as *mut _ as *mut c_void,
-                &mut tu4 as *mut _ as *mut c_void,
+                &mut lin as *mut _ as *mut c_void, &mut pin as *mut _ as *mut c_void,
+                &mut hout as *mut _ as *mut c_void, &mut pf as *mut _ as *mut c_void,
+                &mut es as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void,
             ];
-            let gx = ((tu4 + 255) / 256) as u32;
-            unsafe { k.p2p_wait_and_add_f16.launch((gx, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
+            unsafe { k.hc_embed_add_broadcast_p2p_f16.launch((m as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
         }
         dump_stat("embed_h", &sc.h_buf, (m as usize) * HC_DIM, self.rank, s)?;
 
@@ -725,7 +738,7 @@ impl RankState {
                                 &mut nq as *mut _ as *mut c_void, &mut mg as *mut _ as *mut c_void,
                                 &mut bg as *mut _ as *mut c_void, &mut ow as *mut _ as *mut c_void,
                             ];
-                            unsafe { k.qsa_topk_groups_expand_i32.launch((m as u32, 1, 1), (256, 1, 1), 256, s, &mut params)?; }
+                            unsafe { k.qsa_topk_groups_expand_i32.launch((m as u32, 1, 1), (256, 1, 1), 288, s, &mut params)?; }
                         }
                         {
                             let mut qo = sc.qsa_q.ptr; let mut go = sc.qsa_gate.ptr;
@@ -1012,116 +1025,140 @@ impl RankState {
         };
         let k = &self.kernels;
         let s = &self.stream;
+        let p2p_s = &self.p2p_stream;
+        let p2p_ev = &self.p2p_ev;
+        let p2p_done_ev = &self.p2p_done_ev;
         let w = &self.weights;
         let sc = &self.scratch;
         let eps = EPS;
         let mut seq = self.seq_counter;
+        let mut blk_slot = seq;
         let mut has_pending = false;
+        let mut pending_slices: usize = 0;
+        let mut pending_slice_m: usize = 0;
+        let mut pending_base_seq: u32 = 0;
+        let mut pending_blk_slot: u32 = 0;
+        let mut p2p_inflight = false;
 
-        // 1. Sharded Embedding + TP=2 P2P AllReduce
+        // 1. Sharded Embedding + 4x-smaller [M, 2048] TP=2 P2P AllReduce + Broadcast to 4 HC streams!
         let _t_emb = ev_s(&ev, s)?;
         seq = seq.wrapping_add(1);
-        let hc_off = Self::hc_slot_off(seq);
-        let emb_peer_dst = self.peer_recv_hc_ptr + hc_off as u64;
+        blk_slot = blk_slot.wrapping_add(1);
+        let emb_blk_off = Self::blk_slot_off(blk_slot);
+        let emb_peer_dst = self.peer_recv_blk_ptr + emb_blk_off as u64;
         {
             let mut et = w.embed_w.ptr; let mut ti = sc.tok_ids.ptr;
-            let mut hout = sc.h_buf.ptr; let mut pout = if m > 16 { 0u64 } else { emb_peer_dst };
+            let mut lout = sc.blk_out.ptr; let mut pout = if m > 16 { 0u64 } else { emb_peer_dst };
             let mut mm = m; let mut vs = w.vocab_start as i32; let mut vl = VOCAB_LOCAL as i32;
             let mut params = [
                 &mut et as *mut _ as *mut c_void, &mut ti as *mut _ as *mut c_void,
-                &mut hout as *mut _ as *mut c_void, &mut pout as *mut _ as *mut c_void,
+                &mut lout as *mut _ as *mut c_void, &mut pout as *mut _ as *mut c_void,
                 &mut mm as *mut _ as *mut c_void, &mut vs as *mut _ as *mut c_void, &mut vl as *mut _ as *mut c_void,
             ];
-            unsafe { k.hc_embed_init_f16.launch((m as u32, 4, 1), (256, 1, 1), 0, s, &mut params)?; }
+            unsafe { k.hc_embed_local_f16.launch((m as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
         }
         if m > 16 {
-            DeviceBuf::copy_dtod_async(emb_peer_dst, sc.h_buf.ptr, (m as usize) * HC_DIM * 2, s)?;
+            DeviceBuf::copy_dtod_async(emb_peer_dst, sc.blk_out.ptr, (m as usize) * H_DIM * 2, s)?;
         }
         k.p2p_signal(s, self.peer_flag_ptr, seq)?;
         {
-            let mut lio = sc.h_buf.ptr; let mut pin = sc.peer_recv_hc.ptr + hc_off as u64;
-            let mut pf = sc.peer_flag.ptr; let mut es = seq; let mut tu4 = m * (HC_DIM as i32 / 8);
+            let mut lin = sc.blk_out.ptr; let mut pin = sc.peer_recv_blk.ptr + emb_blk_off as u64;
+            let mut hout = sc.h_buf.ptr; let mut pf = sc.peer_flag.ptr; let mut es = seq; let mut mm = m;
             let mut params = [
-                &mut lio as *mut _ as *mut c_void, &mut pin as *mut _ as *mut c_void,
-                &mut pf as *mut _ as *mut c_void, &mut es as *mut _ as *mut c_void, &mut tu4 as *mut _ as *mut c_void,
+                &mut lin as *mut _ as *mut c_void, &mut pin as *mut _ as *mut c_void,
+                &mut hout as *mut _ as *mut c_void, &mut pf as *mut _ as *mut c_void,
+                &mut es as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void,
             ];
-            unsafe { k.p2p_wait_and_add_f16.launch(((((m as usize * HC_DIM / 8) + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
+            unsafe { k.hc_embed_add_broadcast_p2p_f16.launch((m as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
         }
 
         ev_e(&mut ev, 0, _t_emb, s)?;
-        let run_hc_pre = |hc: &HcWeights, peer_blk: CUdeviceptr, seq: u32, has_pending: bool, ev: &mut Option<&mut Vec<(usize, CudaEvent, CudaEvent)>>| -> Result<(), String> {
+        let run_hc_pre_slice = |hc: &HcWeights, peer_blk_base: CUdeviceptr, r_off: usize, rm: i32, seq_w: u32, has_pending: bool, ev: &mut Option<&mut Vec<(usize, CudaEvent, CudaEvent)>>| -> Result<(), String> {
             let _t_hc = ev_s(ev, s)?;
+            let h_off_b = (r_off * HC_DIM * 2) as u64;
+            let blk_off_b = (r_off * H_DIM * 2) as u64;
+            let dn_off_b = (r_off * 256 * 2) as u64;
+            let inj_off_b = (r_off * 4 * 2) as u64;
+            let ip_off_b = (r_off * 16 * 4) as u64;
+            let (w_inj_ptr, inj_part_ptr, io_ptr) = if hc.has_inj {
+                (hc.down_inj_w.ptr + (256 * HC_DIM * 2) as u64, sc.inj_part_f32.ptr + ip_off_b, sc.inj_buf.ptr + inj_off_b)
+            } else {
+                (0u64, 0u64, 0u64)
+            };
             if has_pending {
-                let mut hio = sc.h_buf.ptr; let mut xn = sc.xn_buf.ptr;
-                let mut lb = sc.blk_out.ptr; let mut pb = peer_blk;
-                let mut inj = sc.inj_buf.ptr; let mut nw = hc.norm_w.ptr;
-                let mut pf = sc.peer_flag.ptr; let mut es = seq; let mut mm = m; let mut e = eps;
+                let mut hio = sc.h_buf.ptr + h_off_b; let mut xn = sc.xn_buf.ptr + h_off_b;
+                let mut lb = sc.blk_out.ptr + blk_off_b; let mut pb = peer_blk_base + blk_off_b;
+                let mut inj = sc.inj_buf.ptr + inj_off_b; let mut nw = hc.norm_w.ptr;
+                let mut wi = w_inj_ptr; let mut ip = inj_part_ptr;
+                let mut pf = sc.peer_flag.ptr; let mut es = seq_w; let mut mm = rm; let mut e = eps;
                 let mut params = [
                     &mut hio as *mut _ as *mut c_void, &mut xn as *mut _ as *mut c_void,
                     &mut lb as *mut _ as *mut c_void, &mut pb as *mut _ as *mut c_void,
                     &mut inj as *mut _ as *mut c_void, &mut nw as *mut _ as *mut c_void,
+                    &mut wi as *mut _ as *mut c_void, &mut ip as *mut _ as *mut c_void,
                     &mut pf as *mut _ as *mut c_void, &mut es as *mut _ as *mut c_void,
                     &mut mm as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
                 ];
-                unsafe { k.hc_combine_rms_norm_p2p_f16.launch((m as u32, 4, 1), (256, 1, 1), 32, s, &mut params)?; }
+                unsafe { k.hc_combine_rms_norm_inj_p2p_f16.launch((rm as u32, 4, 1), (256, 1, 1), 128, s, &mut params)?; }
             } else {
-                let mut x = sc.h_buf.ptr; let mut nw = hc.norm_w.ptr; let mut out = sc.xn_buf.ptr;
-                let mut mm = m; let mut e = eps;
+                let mut x = sc.h_buf.ptr + h_off_b; let mut nw = hc.norm_w.ptr; let mut out = sc.xn_buf.ptr + h_off_b;
+                let mut wi = w_inj_ptr; let mut ip = inj_part_ptr;
+                let mut mm = rm; let mut e = eps;
                 let mut params = [
                     &mut x as *mut _ as *mut c_void, &mut nw as *mut _ as *mut c_void,
-                    &mut out as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
+                    &mut out as *mut _ as *mut c_void, &mut wi as *mut _ as *mut c_void,
+                    &mut ip as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void,
+                    &mut e as *mut _ as *mut c_void,
                 ];
-                unsafe { k.hc_rms_norm_f16.launch((m as u32, 4, 1), (256, 1, 1), 32, s, &mut params)?; }
+                unsafe { k.hc_rms_norm_inj_f16.launch((rm as u32, 4, 1), (256, 1, 1), 128, s, &mut params)?; }
             }
-            let (n_comb, io_ptr) = if hc.has_inj { (260i32, sc.inj_buf.ptr) } else { (256i32, 0u64) };
-            let hc_ks = if m <= 128 { 8 } else if m <= 512 { 4 } else if m <= 1024 { 2 } else { 1 };
-            if hc_ks == 1 {
-                k.linear_f16(s, sc.xn_buf.ptr, hc.down_inj_w.ptr, sc.hc_down_raw.ptr, 0, m, n_comb, HC_DIM as i32)?;
-                let mut comb = sc.hc_down_raw.ptr; let mut dn = sc.hc_down.ptr;
-                let mut io = io_ptr; let mut mm = m; let mut nc = n_comb;
+            if rm >= 1536 {
+                let mut xn = sc.xn_buf.ptr + h_off_b; let mut wd = hc.down_inj_w.ptr;
+                let mut dn = sc.hc_down.ptr + dn_off_b; let mut ip = inj_part_ptr; let mut io = io_ptr;
+                let mut mm = rm;
                 let mut params = [
-                    &mut comb as *mut _ as *mut c_void, &mut dn as *mut _ as *mut c_void,
-                    &mut io as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void, &mut nc as *mut _ as *mut c_void,
+                    &mut xn as *mut _ as *mut c_void, &mut wd as *mut _ as *mut c_void,
+                    &mut dn as *mut _ as *mut c_void, &mut ip as *mut _ as *mut c_void,
+                    &mut io as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void,
                 ];
-                unsafe { k.hc_split_silu_inj_f16.launch((m as u32, 1, 1), (288, 1, 1), 0, s, &mut params)?; }
+                unsafe { k.hc_down_silu_hmma_64x128.launch((((rm + 63) / 64) as u32, 2, 1), (256, 1, 1), 30720, s, &mut params)?; }
             } else {
+                let hc_ks = if rm <= 16 { 8 } else if rm <= 128 { 16 } else if rm <= 256 { 8 } else if rm <= 512 { 4 } else { 2 };
                 {
-                    let mut a = sc.xn_buf.ptr; let mut b = hc.down_inj_w.ptr; let mut p = sc.gemm_splitk_buf.ptr;
-                    let mut mm = m; let mut nc = n_comb; let mut kk = HC_DIM as i32; let mut ks = hc_ks;
+                    let mut a = sc.xn_buf.ptr + h_off_b; let mut b = hc.down_inj_w.ptr; let mut p = sc.gemm_splitk_buf.ptr;
+                    let mut mm = rm; let mut n256 = 256i32; let mut kk = HC_DIM as i32; let mut ks = hc_ks;
                     let mut params = [
                         &mut a as *mut _ as *mut c_void, &mut b as *mut _ as *mut c_void, &mut p as *mut _ as *mut c_void,
-                        &mut mm as *mut _ as *mut c_void, &mut nc as *mut _ as *mut c_void,
+                        &mut mm as *mut _ as *mut c_void, &mut n256 as *mut _ as *mut c_void,
                         &mut kk as *mut _ as *mut c_void, &mut ks as *mut _ as *mut c_void,
                     ];
-                    if m <= 16 {
-                        let gx = ((n_comb + 31) / 32) as u32;
-                        unsafe { k.gemm_fp16_hmma_m16_splitk.launch((gx, hc_ks as u32, 1), (128, 1, 1), 13824, s, &mut params)?; }
+                    if rm <= 16 {
+                        unsafe { k.gemm_fp16_hmma_m16_splitk.launch((8, hc_ks as u32, 1), (128, 1, 1), 13824, s, &mut params)?; }
                     } else {
-                        let gx = ((n_comb + 63) / 64) as u32;
-                        let gy = ((m + 63) / 64) as u32;
-                        unsafe { k.gemm_fp16_hmma_64x64_splitk.launch((gx, gy, hc_ks as u32), (128, 1, 1), 20480, s, &mut params)?; }
+                        let gy = ((rm + 63) / 64) as u32;
+                        unsafe { k.gemm_fp16_hmma_64x64_splitk.launch((4, gy, hc_ks as u32), (128, 1, 1), 20480, s, &mut params)?; }
                     }
                 }
                 {
-                    let mut sp = sc.gemm_splitk_buf.ptr; let mut dn = sc.hc_down.ptr;
-                    let mut io = io_ptr; let mut mm = m; let mut nc = n_comb; let mut ks = hc_ks;
+                    let mut sp = sc.gemm_splitk_buf.ptr; let mut dn = sc.hc_down.ptr + dn_off_b;
+                    let mut ip = inj_part_ptr; let mut io = io_ptr; let mut mm = rm; let mut ks = hc_ks;
                     let mut params = [
                         &mut sp as *mut _ as *mut c_void, &mut dn as *mut _ as *mut c_void,
-                        &mut io as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void,
-                        &mut nc as *mut _ as *mut c_void, &mut ks as *mut _ as *mut c_void,
+                        &mut ip as *mut _ as *mut c_void, &mut io as *mut _ as *mut c_void,
+                        &mut mm as *mut _ as *mut c_void, &mut ks as *mut _ as *mut c_void,
                     ];
-                    unsafe { k.hc_down_reduce_silu_inj_f16.launch((m as u32, 1, 1), (288, 1, 1), 0, s, &mut params)?; }
+                    unsafe { k.hc_down_reduce_silu_inj_part_f16.launch((rm as u32, 1, 1), (288, 1, 1), 0, s, &mut params)?; }
                 }
             }
             {
-                let mut dn = sc.hc_down.ptr; let mut uw = hc.up_w.ptr;
-                let mut xn = sc.xn_buf.ptr; let mut bo = sc.blk_in.ptr; let mut mm = m;
+                let mut dn = sc.hc_down.ptr + dn_off_b; let mut uw = hc.up_w.ptr;
+                let mut xn = sc.xn_buf.ptr + h_off_b; let mut bo = sc.blk_in.ptr + blk_off_b; let mut mm = rm;
                 let mut params = [
                     &mut dn as *mut _ as *mut c_void, &mut uw as *mut _ as *mut c_void,
                     &mut xn as *mut _ as *mut c_void, &mut bo as *mut _ as *mut c_void,
                     &mut mm as *mut _ as *mut c_void,
                 ];
-                unsafe { k.hc_up_mix_hmma_prefill.launch((((m + 31) / 32) as u32, 32, 1), (128, 1, 1), 27136, s, &mut params)?; }
+                unsafe { k.hc_up_mix_hmma_prefill.launch((((rm + 31) / 32) as u32, 32, 1), (128, 1, 1), 27136, s, &mut params)?; }
             }
             ev_e(ev, 1, _t_hc, s)?;
             Ok(())
@@ -1129,25 +1166,21 @@ impl RankState {
 
         let mut gdn_idx = 0usize;
         let mut qsa_idx = 0usize;
+        let m_u = m as usize;
+        let pipe_slices: usize = if m >= 1024 { 4 } else if m >= 256 { 2 } else { 1 };
+        let pipe_slice_m: usize = if pipe_slices > 1 {
+            ((m_u + pipe_slices - 1) / pipe_slices + 63) & !63
+        } else {
+            m_u
+        };
+        let mut l39_finished_final = false;
+
         for l in 0..NUM_LAYERS {
             let lw = &w.layers[l];
+            let mut attn_hc_done = false;
             if let Some(ple) = &lw.ple {
                 let _t_ple = ev_s(&ev, s)?;
-                if has_pending {
-                    let mut hio = sc.h_buf.ptr; let mut xn: CUdeviceptr = 0;
-                    let mut lb = sc.blk_out.ptr; let mut pb = sc.peer_recv_blk.ptr + Self::blk_slot_off(seq) as u64;
-                    let mut inj = sc.inj_buf.ptr; let mut nw = lw.attn_hc.norm_w.ptr;
-                    let mut pf = sc.peer_flag.ptr; let mut es = seq; let mut mm = m; let mut e = eps;
-                    let mut params = [
-                        &mut hio as *mut _ as *mut c_void, &mut xn as *mut _ as *mut c_void,
-                        &mut lb as *mut _ as *mut c_void, &mut pb as *mut _ as *mut c_void,
-                        &mut inj as *mut _ as *mut c_void, &mut nw as *mut _ as *mut c_void,
-                        &mut pf as *mut _ as *mut c_void, &mut es as *mut _ as *mut c_void,
-                        &mut mm as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
-                    ];
-                    unsafe { k.hc_combine_rms_norm_p2p_f16.launch((m as u32, 4, 1), (256, 1, 1), 0, s, &mut params)?; }
-                    has_pending = false;
-                }
+                // Hoist h_buf-independent PLE work BEFORE hc_combine so it overlaps 100% with MoE P2P DMA!
                 {
                     let mut ii = sc.tok_ids.ptr; let mut nc = sc.ngram_ctx.ptr; let mut qsl = sc.qsl.ptr;
                     let mut mult = ple.multipliers.ptr; let mut vs = ple.vocab_sizes.ptr; let mut off = ple.offsets.ptr;
@@ -1167,35 +1200,131 @@ impl RankState {
                 }
                 k.linear_f16(s, sc.ple_emb.ptr, ple.key_proj_w.ptr, sc.ple_k.ptr, 0, m, HC_DIM as i32, H_DIM as i32)?;
                 k.linear_f16(s, sc.ple_emb.ptr, ple.value_proj_w.ptr, sc.ple_v.ptr, 0, m, H_DIM as i32, H_DIM as i32)?;
-                {
-                    let mut kp = sc.ple_k.ptr; let mut vp = sc.ple_v.ptr; let mut hp = sc.h_buf.ptr;
-                    let mut nkw = ple.norm_key_w.ptr; let mut nqw = ple.norm_query_w.ptr; let mut ncw = ple.norm_conv_w.ptr;
-                    let mut gv = sc.ple_gv.ptr; let mut ci = sc.ple_ci.ptr; let mut mm = m; let mut e = eps;
-                    let mut params = [
-                        &mut kp as *mut _ as *mut c_void, &mut vp as *mut _ as *mut c_void, &mut hp as *mut _ as *mut c_void,
-                        &mut nkw as *mut _ as *mut c_void, &mut nqw as *mut _ as *mut c_void, &mut ncw as *mut _ as *mut c_void,
-                        &mut gv as *mut _ as *mut c_void, &mut ci as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
-                    ];
-                    unsafe { k.ple_gate_norm_f16.launch((m as u32, 4, 1), (256, 1, 1), 128, s, &mut params)?; }
-                }
-                {
-                    let mut ci = sc.ple_ci.ptr; let mut gv = sc.ple_gv.ptr; let mut cw = ple.conv1d_w.ptr;
-                    let mut cs = sc.ple_conv_state.ptr + (seq_slot * HC_DIM * 9 * 2) as u64;
-                    let mut hio = sc.h_buf.ptr; let mut tl = m;
-                    let mut params = [
-                        &mut ci as *mut _ as *mut c_void, &mut gv as *mut _ as *mut c_void, &mut cw as *mut _ as *mut c_void,
-                        &mut cs as *mut _ as *mut c_void, &mut hio as *mut _ as *mut c_void, &mut tl as *mut _ as *mut c_void,
-                    ];
-                    unsafe { k.ple_dilated_conv_add_prefill_f16.launch((m as u32, 4, 1), (256, 1, 1), 0, s, &mut params)?; }
-                    let mut up = [
-                        &mut ci as *mut _ as *mut c_void, &mut cs as *mut _ as *mut c_void, &mut tl as *mut _ as *mut c_void,
-                    ];
-                    unsafe { k.ple_update_conv_state_f16.launch(((HC_DIM as u32) / 256, 1, 1), (256, 1, 1), 0, s, &mut up)?; }
+                if has_pending && pending_slices > 1 {
+                    let peer_base = sc.peer_recv_blk.ptr + Self::blk_slot_off(pending_blk_slot) as u64;
+                    let mut r_off = 0usize;
+                    let mut c_idx = 0usize;
+                    while r_off < m_u && c_idx < pending_slices {
+                        let rm = (m_u - r_off).min(pending_slice_m);
+                        let seq_c = pending_base_seq.wrapping_add((c_idx + 1) as u32);
+                        let h_off_b = (r_off * HC_DIM * 2) as u64;
+                        let blk_off_b = (r_off * H_DIM * 2) as u64;
+                        let inj_off_b = (r_off * 4 * 2) as u64;
+                        {
+                            let mut hio = sc.h_buf.ptr + h_off_b; let mut xn: CUdeviceptr = 0;
+                            let mut lb = sc.blk_out.ptr + blk_off_b; let mut pb = peer_base + blk_off_b;
+                            let mut inj = sc.inj_buf.ptr + inj_off_b; let mut nw = lw.attn_hc.norm_w.ptr;
+                            let mut pf = sc.peer_flag.ptr; let mut es = seq_c; let mut mm = rm as i32; let mut e = eps;
+                            let mut params = [
+                                &mut hio as *mut _ as *mut c_void, &mut xn as *mut _ as *mut c_void,
+                                &mut lb as *mut _ as *mut c_void, &mut pb as *mut _ as *mut c_void,
+                                &mut inj as *mut _ as *mut c_void, &mut nw as *mut _ as *mut c_void,
+                                &mut pf as *mut _ as *mut c_void, &mut es as *mut _ as *mut c_void,
+                                &mut mm as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.hc_combine_rms_norm_p2p_f16.launch((rm as u32, 4, 1), (256, 1, 1), 0, s, &mut params)?; }
+                        }
+                        {
+                            let mut kp = sc.ple_k.ptr + h_off_b; let mut vp = sc.ple_v.ptr + blk_off_b; let mut hp = sc.h_buf.ptr + h_off_b;
+                            let mut nkw = ple.norm_key_w.ptr; let mut nqw = ple.norm_query_w.ptr; let mut ncw = ple.norm_conv_w.ptr;
+                            let mut gv = sc.ple_gv.ptr + h_off_b; let mut ci = sc.ple_ci.ptr + h_off_b; let mut mm = rm as i32; let mut e = eps;
+                            let mut params = [
+                                &mut kp as *mut _ as *mut c_void, &mut vp as *mut _ as *mut c_void, &mut hp as *mut _ as *mut c_void,
+                                &mut nkw as *mut _ as *mut c_void, &mut nqw as *mut _ as *mut c_void, &mut ncw as *mut _ as *mut c_void,
+                                &mut gv as *mut _ as *mut c_void, &mut ci as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.ple_gate_norm_f16.launch((rm as u32, 4, 1), (256, 1, 1), 128, s, &mut params)?; }
+                        }
+                        {
+                            let mut ci = sc.ple_ci.ptr; let mut gv = sc.ple_gv.ptr; let mut cw = ple.conv1d_w.ptr;
+                            let mut cs = sc.ple_conv_state.ptr + (seq_slot * HC_DIM * 9 * 2) as u64;
+                            let mut hio = sc.h_buf.ptr; let mut tl = rm as i32; let mut ro = r_off as i32;
+                            let mut params = [
+                                &mut ci as *mut _ as *mut c_void, &mut gv as *mut _ as *mut c_void, &mut cw as *mut _ as *mut c_void,
+                                &mut cs as *mut _ as *mut c_void, &mut hio as *mut _ as *mut c_void,
+                                &mut tl as *mut _ as *mut c_void, &mut ro as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.ple_dilated_conv_add_prefill_f16.launch((rm as u32, 4, 1), (256, 1, 1), 0, s, &mut params)?; }
+                        }
+                        run_hc_pre_slice(&lw.attn_hc, 0, r_off, rm as i32, 0, false, &mut ev)?;
+                        r_off += rm;
+                        c_idx += 1;
+                    }
+                    {
+                        let mut ci = sc.ple_ci.ptr; let mut cs = sc.ple_conv_state.ptr + (seq_slot * HC_DIM * 9 * 2) as u64; let mut tl = m;
+                        let mut up = [
+                            &mut ci as *mut _ as *mut c_void, &mut cs as *mut _ as *mut c_void, &mut tl as *mut _ as *mut c_void,
+                        ];
+                        unsafe { k.ple_update_conv_state_f16.launch(((HC_DIM as u32) / 256, 1, 1), (256, 1, 1), 0, s, &mut up)?; }
+                    }
+                    has_pending = false;
+                    pending_slices = 0;
+                    attn_hc_done = true;
+                } else {
+                    if has_pending {
+                        let mut hio = sc.h_buf.ptr; let mut xn: CUdeviceptr = 0;
+                        let mut lb = sc.blk_out.ptr; let mut pb = sc.peer_recv_blk.ptr + Self::blk_slot_off(pending_blk_slot) as u64;
+                        let mut inj = sc.inj_buf.ptr; let mut nw = lw.attn_hc.norm_w.ptr;
+                        let mut pf = sc.peer_flag.ptr; let mut es = seq; let mut mm = m; let mut e = eps;
+                        let mut params = [
+                            &mut hio as *mut _ as *mut c_void, &mut xn as *mut _ as *mut c_void,
+                            &mut lb as *mut _ as *mut c_void, &mut pb as *mut _ as *mut c_void,
+                            &mut inj as *mut _ as *mut c_void, &mut nw as *mut _ as *mut c_void,
+                            &mut pf as *mut _ as *mut c_void, &mut es as *mut _ as *mut c_void,
+                            &mut mm as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
+                        ];
+                        unsafe { k.hc_combine_rms_norm_p2p_f16.launch((m as u32, 4, 1), (256, 1, 1), 0, s, &mut params)?; }
+                        has_pending = false;
+                        pending_slices = 0;
+                    }
+                    {
+                        let mut kp = sc.ple_k.ptr; let mut vp = sc.ple_v.ptr; let mut hp = sc.h_buf.ptr;
+                        let mut nkw = ple.norm_key_w.ptr; let mut nqw = ple.norm_query_w.ptr; let mut ncw = ple.norm_conv_w.ptr;
+                        let mut gv = sc.ple_gv.ptr; let mut ci = sc.ple_ci.ptr; let mut mm = m; let mut e = eps;
+                        let mut params = [
+                            &mut kp as *mut _ as *mut c_void, &mut vp as *mut _ as *mut c_void, &mut hp as *mut _ as *mut c_void,
+                            &mut nkw as *mut _ as *mut c_void, &mut nqw as *mut _ as *mut c_void, &mut ncw as *mut _ as *mut c_void,
+                            &mut gv as *mut _ as *mut c_void, &mut ci as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
+                        ];
+                        unsafe { k.ple_gate_norm_f16.launch((m as u32, 4, 1), (256, 1, 1), 128, s, &mut params)?; }
+                    }
+                    {
+                        let mut ci = sc.ple_ci.ptr; let mut gv = sc.ple_gv.ptr; let mut cw = ple.conv1d_w.ptr;
+                        let mut cs = sc.ple_conv_state.ptr + (seq_slot * HC_DIM * 9 * 2) as u64;
+                        let mut hio = sc.h_buf.ptr; let mut tl = m; let mut ro = 0i32;
+                        let mut params = [
+                            &mut ci as *mut _ as *mut c_void, &mut gv as *mut _ as *mut c_void, &mut cw as *mut _ as *mut c_void,
+                            &mut cs as *mut _ as *mut c_void, &mut hio as *mut _ as *mut c_void,
+                            &mut tl as *mut _ as *mut c_void, &mut ro as *mut _ as *mut c_void,
+                        ];
+                        unsafe { k.ple_dilated_conv_add_prefill_f16.launch((m as u32, 4, 1), (256, 1, 1), 0, s, &mut params)?; }
+                        let mut up = [
+                            &mut ci as *mut _ as *mut c_void, &mut cs as *mut _ as *mut c_void, &mut tl as *mut _ as *mut c_void,
+                        ];
+                        unsafe { k.ple_update_conv_state_f16.launch(((HC_DIM as u32) / 256, 1, 1), (256, 1, 1), 0, s, &mut up)?; }
+                    }
                 }
                 ev_e(&mut ev, 11, _t_ple, s)?;
             }
 
-            run_hc_pre(&lw.attn_hc, sc.peer_recv_blk.ptr + Self::blk_slot_off(seq) as u64, seq, has_pending, &mut ev)?;
+            if !attn_hc_done {
+                if has_pending && pending_slices > 1 {
+                    let peer_base = sc.peer_recv_blk.ptr + Self::blk_slot_off(pending_blk_slot) as u64;
+                    let mut r_off = 0usize;
+                    let mut c_idx = 0usize;
+                    while r_off < m_u && c_idx < pending_slices {
+                        let rm = (m_u - r_off).min(pending_slice_m);
+                        let seq_c = pending_base_seq.wrapping_add((c_idx + 1) as u32);
+                        run_hc_pre_slice(&lw.attn_hc, peer_base, r_off, rm as i32, seq_c, true, &mut ev)?;
+                        r_off += rm;
+                        c_idx += 1;
+                    }
+                } else {
+                    let peer_base = sc.peer_recv_blk.ptr + Self::blk_slot_off(pending_blk_slot) as u64;
+                    run_hc_pre_slice(&lw.attn_hc, peer_base, 0, m, seq, has_pending, &mut ev)?;
+                }
+                has_pending = false;
+            }
             if capture_aux {
                 if let Some(df) = &self.dflash {
                     let tap_opt = match l {
@@ -1214,14 +1343,18 @@ impl RankState {
                     }
                 }
             }
-            seq = seq.wrapping_add(1);
-            let attn_peer_dst = self.peer_recv_blk_ptr + Self::blk_slot_off(seq) as u64;
+            blk_slot = blk_slot.wrapping_add(1);
+            let attn_blk_slot = blk_slot;
+            let attn_peer_dst = self.peer_recv_blk_ptr + Self::blk_slot_off(attn_blk_slot) as u64;
+            let attn_local_src = sc.peer_recv_blk.ptr + Self::blk_slot_off(attn_blk_slot) as u64;
+            let mut attn_slices: usize = 1;
+            let mut attn_base_seq: u32 = seq;
             match &lw.attn {
                 LayerAttn::Gdn(gw) => {
                     let _t_gp = ev_s(&ev, s)?;
                     k.linear_f16(s, sc.blk_in.ptr, gw.in_qkvzab_w.ptr, sc.gdn_qkvzab.ptr, 0, m, 6176, H_DIM as i32)?;
                     ev_e(&mut ev, 2, _t_gp, s)?;
-                    if m <= 32 {
+                    if m <= 16 {
                         let _t_gc = ev_s(&ev, s)?;
                         {
                             let mut qi = sc.gdn_qkvzab.ptr; let mut cw = gw.conv1d_w.ptr;
@@ -1347,11 +1480,36 @@ impl RankState {
                         ev_e(&mut ev, 4, _t_gcore, s)?;
                     }
                     let _t_go = ev_s(&ev, s)?;
-                    if m > 16 {
+                    if p2p_inflight { s.wait_event(p2p_done_ev)?; p2p_inflight = false; }
+                    if pipe_slices > 1 {
+                        attn_slices = pipe_slices;
+                        attn_base_seq = seq;
+                        let mut c_idx = 0usize;
+                        let mut r_off = 0usize;
+                        while r_off < m_u && c_idx < pipe_slices {
+                            let rm = (m_u - r_off).min(pipe_slice_m);
+                            let byte_off = (r_off * H_DIM * 2) as u64;
+                            let bytes = rm * H_DIM * 2;
+                            seq = seq.wrapping_add(1);
+                            k.linear_f16(s, sc.gdn_y.ptr + byte_off, gw.out_proj_w.ptr, sc.blk_out.ptr + byte_off, 0, rm as i32, H_DIM as i32, GDN_Z_LOCAL as i32)?;
+                            p2p_ev[c_idx].record(s)?;
+                            p2p_s.wait_event(&p2p_ev[c_idx])?;
+                            DeviceBuf::copy_dtod_async(attn_peer_dst + byte_off, sc.blk_out.ptr + byte_off, bytes, p2p_s)?;
+                            DeviceBuf::copy_dtod_async(self.peer_flag_ptr, sc.p2p_seq_table.ptr + ((seq & 0xFFFF) as u64) * 4, 4, p2p_s)?;
+                            r_off += rm;
+                            c_idx += 1;
+                        }
+                        p2p_done_ev.record(p2p_s)?;
+                        p2p_inflight = true;
+                    } else if m > 16 {
+                        seq = seq.wrapping_add(1);
                         k.linear_f16(s, sc.gdn_y.ptr, gw.out_proj_w.ptr, sc.blk_out.ptr, 0, m, H_DIM as i32, GDN_Z_LOCAL as i32)?;
-                        DeviceBuf::copy_dtod_async(attn_peer_dst, sc.blk_out.ptr, (m as usize) * H_DIM * 2, s)?;
+                        DeviceBuf::copy_dtod_async(attn_peer_dst, sc.blk_out.ptr, m_u * H_DIM * 2, s)?;
+                        k.p2p_signal(s, self.peer_flag_ptr, seq)?;
                     } else {
+                        seq = seq.wrapping_add(1);
                         k.linear_f16(s, sc.gdn_y.ptr, gw.out_proj_w.ptr, sc.blk_out.ptr, attn_peer_dst, m, H_DIM as i32, GDN_Z_LOCAL as i32)?;
+                        k.p2p_signal(s, self.peer_flag_ptr, seq)?;
                     }
                     ev_e(&mut ev, 2, _t_go, s)?;
                     gdn_idx += 1;
@@ -1413,27 +1571,57 @@ impl RankState {
                     }
                     ev_e(&mut ev, 6, _t_qpr, s)?;
                     let _t_qa = ev_s(&ev, s)?;
+                    if l == NUM_LAYERS - 1 && !compute_last_logits && !compute_last_logits_f16 {
+                        // Non-final chunk on final layer: QSA KV/indexer caches are now fully populated!
+                        // Zero persistent state depends on L39 QSA attention output, o_proj, mlp_hc, or MoE!
+                        ev_e(&mut ev, 7, _t_qa, s)?;
+                        l39_finished_final = true;
+                        break;
+                    }
+                    let q_start = if l == NUM_LAYERS - 1 { m_u - 1 } else { 0 };
+                    let q_cnt = if l == NUM_LAYERS - 1 { 1i32 } else { m };
                     if max_kv_pos < 4096 {
-                        let mut qo = sc.qsa_q.ptr; let mut go = sc.qsa_gate.ptr;
-                        let mut kc = sc.qsa_k_caches[qsa_idx].ptr; let mut vc = sc.qsa_v_caches[qsa_idx].ptr;
-                        let mut bt = sc.qsa_block_table.ptr; let mut pos = sc.positions.ptr; let mut q2s = sc.q_to_seq.ptr;
-                        let mut ao = sc.qsa_ao.ptr; let mut nq = m; let mut hq = QSA_HQ_LOCAL as i32;
-                        let mut bs = QSA_BLOCK_SIZE as i32; let mut mb = 32i32;
-                        let mut ks = qw.k_scale; let mut vs = qw.v_scale; let mut asc = 1.0f32 / 16.0f32;
-                        let mut params = [
-                            &mut qo as *mut _ as *mut c_void, &mut go as *mut _ as *mut c_void,
-                            &mut kc as *mut _ as *mut c_void, &mut vc as *mut _ as *mut c_void,
-                            &mut bt as *mut _ as *mut c_void, &mut pos as *mut _ as *mut c_void, &mut q2s as *mut _ as *mut c_void,
-                            &mut ao as *mut _ as *mut c_void, &mut nq as *mut _ as *mut c_void, &mut hq as *mut _ as *mut c_void,
-                            &mut bs as *mut _ as *mut c_void, &mut mb as *mut _ as *mut c_void,
-                            &mut ks as *mut _ as *mut c_void, &mut vs as *mut _ as *mut c_void, &mut asc as *mut _ as *mut c_void,
-                        ];
-                        unsafe { k.qsa_fp8_causal_flash_hmma_f16.launch((((m + 15) / 16) as u32, ((QSA_HQ_LOCAL + 1) / 2) as u32, 1), (256, 1, 1), 45120, s, &mut params)?; }
+                        if l == NUM_LAYERS - 1 {
+                            let mut qo = sc.qsa_q.ptr + (q_start * 8 * 256 * 2) as u64;
+                            let mut go = sc.qsa_gate.ptr + (q_start * 8 * 256 * 2) as u64;
+                            let mut kc = sc.qsa_k_caches[qsa_idx].ptr; let mut vc = sc.qsa_v_caches[qsa_idx].ptr;
+                            let mut bt = sc.qsa_block_table.ptr;
+                            let mut q2s = sc.q_to_seq.ptr + (q_start * 4) as u64;
+                            let mut pos = sc.positions.ptr + (q_start * 4) as u64;
+                            let mut ao = sc.qsa_ao.ptr + (q_start * 8 * 256 * 2) as u64;
+                            let mut nq = 1i32; let mut hq = QSA_HQ_LOCAL as i32;
+                            let mut bs = QSA_BLOCK_SIZE as i32; let mut mb = 32i32;
+                            let mut ks = qw.k_scale; let mut vs = qw.v_scale; let mut asc = 1.0f32 / 16.0f32;
+                            let mut params = [
+                                &mut qo as *mut _ as *mut c_void, &mut go as *mut _ as *mut c_void,
+                                &mut kc as *mut _ as *mut c_void, &mut vc as *mut _ as *mut c_void,
+                                &mut bt as *mut _ as *mut c_void, &mut q2s as *mut _ as *mut c_void, &mut pos as *mut _ as *mut c_void,
+                                &mut ao as *mut _ as *mut c_void, &mut nq as *mut _ as *mut c_void, &mut hq as *mut _ as *mut c_void,
+                                &mut bs as *mut _ as *mut c_void, &mut mb as *mut _ as *mut c_void,
+                                &mut ks as *mut _ as *mut c_void, &mut vs as *mut _ as *mut c_void, &mut asc as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.qsa_fp8_causal_attn_decode_f16.launch((2, 1, 1), (128, 1, 1), 0, s, &mut params)?; }
+                        } else {
+                            let mut qo = sc.qsa_q.ptr; let mut go = sc.qsa_gate.ptr;
+                            let mut kc = sc.qsa_k_caches[qsa_idx].ptr; let mut vc = sc.qsa_v_caches[qsa_idx].ptr;
+                            let mut bt = sc.qsa_block_table.ptr; let mut pos = sc.positions.ptr; let mut q2s = sc.q_to_seq.ptr;
+                            let mut ao = sc.qsa_ao.ptr; let mut nq = m; let mut hq = QSA_HQ_LOCAL as i32;
+                            let mut bs = QSA_BLOCK_SIZE as i32; let mut mb = 32i32;
+                            let mut ks = qw.k_scale; let mut vs = qw.v_scale; let mut asc = 1.0f32 / 16.0f32;
+                            let mut params = [
+                                &mut qo as *mut _ as *mut c_void, &mut go as *mut _ as *mut c_void,
+                                &mut kc as *mut _ as *mut c_void, &mut vc as *mut _ as *mut c_void,
+                                &mut bt as *mut _ as *mut c_void, &mut pos as *mut _ as *mut c_void, &mut q2s as *mut _ as *mut c_void,
+                                &mut ao as *mut _ as *mut c_void, &mut nq as *mut _ as *mut c_void, &mut hq as *mut _ as *mut c_void,
+                                &mut bs as *mut _ as *mut c_void, &mut mb as *mut _ as *mut c_void,
+                                &mut ks as *mut _ as *mut c_void, &mut vs as *mut _ as *mut c_void, &mut asc as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.qsa_fp8_causal_flash_hmma_f16.launch((((m + 15) / 16) as u32, ((QSA_HQ_LOCAL + 1) / 2) as u32, 1), (256, 1, 1), 45120, s, &mut params)?; }
+                        }
                     } else {
                         let max_g = ((max_kv_pos + 1) >> 2).clamp(1, 32768);
                         let gx = ((max_g + 3) / 4) as u32;
-                        let mut q_off = 0usize;
-                        let m_u = m as usize;
+                        let mut q_off = q_start;
                         while q_off < m_u {
                             let sub_m = (m_u - q_off).min(64) as i32;
                             {
@@ -1444,14 +1632,29 @@ impl RankState {
                                 let mut qng = sc.qsa_num_groups.ptr + (q_off * 4) as u64;
                                 let mut sco = sc.qsa_scores.ptr;
                                 let mut nq = sub_m; let mut cbs = (QSA_BLOCK_SIZE / 4) as i32; let mut mb = 32i32; let mut mg = 32768i32;
-                                let mut params = [
-                                    &mut iq as *mut _ as *mut c_void, &mut ckc as *mut _ as *mut c_void,
-                                    &mut bt as *mut _ as *mut c_void, &mut q2s as *mut _ as *mut c_void,
-                                    &mut qng as *mut _ as *mut c_void, &mut sco as *mut _ as *mut c_void,
-                                    &mut nq as *mut _ as *mut c_void, &mut cbs as *mut _ as *mut c_void,
-                                    &mut mb as *mut _ as *mut c_void, &mut mg as *mut _ as *mut c_void,
-                                ];
-                                let _ti1 = ev_s(&ev, s)?; unsafe { k.qsa_indexer_score_f16.launch((gx, sub_m as u32, 1), (128, 1, 1), 0, s, &mut params)?; } ev_e(&mut ev, 13, _ti1, s)?;
+                                let mut amg = max_g;
+                                let _ti1 = ev_s(&ev, s)?;
+                                if sub_m >= 16 {
+                                    let mut params = [
+                                        &mut iq as *mut _ as *mut c_void, &mut ckc as *mut _ as *mut c_void,
+                                        &mut bt as *mut _ as *mut c_void, &mut q2s as *mut _ as *mut c_void,
+                                        &mut qng as *mut _ as *mut c_void, &mut sco as *mut _ as *mut c_void,
+                                        &mut nq as *mut _ as *mut c_void, &mut cbs as *mut _ as *mut c_void,
+                                        &mut mb as *mut _ as *mut c_void, &mut mg as *mut _ as *mut c_void,
+                                        &mut amg as *mut _ as *mut c_void,
+                                    ];
+                                    unsafe { k.qsa_indexer_score_hmma_f16.launch((((max_g + 63) / 64) as u32, ((sub_m + 15) / 16) as u32, 1), (128, 1, 1), 21760, s, &mut params)?; }
+                                } else {
+                                    let mut params = [
+                                        &mut iq as *mut _ as *mut c_void, &mut ckc as *mut _ as *mut c_void,
+                                        &mut bt as *mut _ as *mut c_void, &mut q2s as *mut _ as *mut c_void,
+                                        &mut qng as *mut _ as *mut c_void, &mut sco as *mut _ as *mut c_void,
+                                        &mut nq as *mut _ as *mut c_void, &mut cbs as *mut _ as *mut c_void,
+                                        &mut mb as *mut _ as *mut c_void, &mut mg as *mut _ as *mut c_void,
+                                    ];
+                                    unsafe { k.qsa_indexer_score_f16.launch((gx, sub_m as u32, 1), (128, 1, 1), 0, s, &mut params)?; }
+                                }
+                                ev_e(&mut ev, 13, _ti1, s)?;
                             }
                             {
                                 let mut sco = sc.qsa_scores.ptr;
@@ -1465,16 +1668,20 @@ impl RankState {
                                     &mut nq as *mut _ as *mut c_void, &mut mg as *mut _ as *mut c_void,
                                     &mut bg as *mut _ as *mut c_void, &mut ow as *mut _ as *mut c_void,
                                 ];
-                                let _ti2 = ev_s(&ev, s)?; unsafe { k.qsa_topk_groups_expand_i32.launch((sub_m as u32, 1, 1), (256, 1, 1), 256, s, &mut params)?; } ev_e(&mut ev, 14, _ti2, s)?;
+                                let _ti2 = ev_s(&ev, s)?; unsafe { k.qsa_topk_groups_expand_i32.launch((sub_m as u32, 1, 1), (256, 1, 1), 288, s, &mut params)?; } ev_e(&mut ev, 14, _ti2, s)?;
                             }
                             q_off += sub_m as usize;
                         }
                         {
-                            let mut qo = sc.qsa_q.ptr; let mut go = sc.qsa_gate.ptr;
+                            let mut qo = sc.qsa_q.ptr + (q_start * 8 * 256 * 2) as u64;
+                            let mut go = sc.qsa_gate.ptr + (q_start * 8 * 256 * 2) as u64;
                             let mut kc = sc.qsa_k_caches[qsa_idx].ptr; let mut vc = sc.qsa_v_caches[qsa_idx].ptr;
-                            let mut bt = sc.qsa_block_table.ptr; let mut tk = sc.qsa_topk.ptr;
-                            let mut q2s = sc.q_to_seq.ptr; let mut qp = sc.positions.ptr;
-                            let mut ao = sc.qsa_ao.ptr; let mut nq = m; let mut hq = QSA_HQ_LOCAL as i32;
+                            let mut bt = sc.qsa_block_table.ptr;
+                            let mut tk = sc.qsa_topk.ptr + (q_start * 2051 * 4) as u64;
+                            let mut q2s = sc.q_to_seq.ptr + (q_start * 4) as u64;
+                            let mut qp = sc.positions.ptr + (q_start * 4) as u64;
+                            let mut ao = sc.qsa_ao.ptr + (q_start * 8 * 256 * 2) as u64;
+                            let mut nq = q_cnt; let mut hq = QSA_HQ_LOCAL as i32;
                             let mut bs = QSA_BLOCK_SIZE as i32; let mut mb = 32i32; let mut tw = 2051i32;
                             let mut ks = qw.k_scale; let mut vs = qw.v_scale; let mut asc = 1.0f32 / 16.0f32;
                             let mut params = [
@@ -1486,27 +1693,199 @@ impl RankState {
                                 &mut bs as *mut _ as *mut c_void, &mut mb as *mut _ as *mut c_void, &mut tw as *mut _ as *mut c_void,
                                 &mut ks as *mut _ as *mut c_void, &mut vs as *mut _ as *mut c_void, &mut asc as *mut _ as *mut c_void,
                             ];
-                            let _ti3 = ev_s(&ev, s)?; unsafe { k.qsa_fp8_sparse_attn_hmma_f16.launch((m as u32, 1, 1), (256, 1, 1), 30080, s, &mut params)?; } ev_e(&mut ev, 15, _ti3, s)?;
+                            let _ti3 = ev_s(&ev, s)?; unsafe { k.qsa_fp8_sparse_attn_hmma_f16.launch((q_cnt as u32, 1, 1), (256, 1, 1), 30080, s, &mut params)?; } ev_e(&mut ev, 15, _ti3, s)?;
                         }
                     }
                     ev_e(&mut ev, 7, _t_qa, s)?;
+                    if l == NUM_LAYERS - 1 {
+                        // Final chunk on Layer 39: ONLY the single last row `m - 1` is needed for lm_head!
+                        // Run L39 o_proj + L39 mlp_hc + L39 MoE + final_hc at M=1 using fast packed decode kernels (~0.19 ms vs 6.8 ms)!
+                        if p2p_inflight { s.wait_event(p2p_done_ev)?; p2p_inflight = false; }
+                        let last_r = m_u - 1;
+                        let h_last = sc.h_buf.ptr + (last_r * HC_DIM * 2) as u64;
+                        let inj_last = sc.inj_buf.ptr + (last_r * 4 * 2) as u64;
+                        let _t_qo = ev_s(&ev, s)?;
+                        seq = seq.wrapping_add(1);
+                        k.linear_f16_k2048_m8_packed(s, sc.qsa_ao.ptr + (last_r * H_DIM * 2) as u64, qw.o_proj_packed.ptr, sc.blk_out.ptr, attn_peer_dst, 1, H_DIM as i32)?;
+                        k.p2p_signal(s, self.peer_flag_ptr, seq)?;
+                        ev_e(&mut ev, 5, _t_qo, s)?;
+                        // L39 mlp_hc (m=1)
+                        let _t_hc1 = ev_s(&ev, s)?;
+                        {
+                            let mut hio = h_last; let mut xn = sc.xn_buf.ptr;
+                            let mut lb = sc.blk_out.ptr; let mut pb = attn_local_src;
+                            let mut inj = inj_last; let mut nw = lw.mlp_hc.norm_w.ptr;
+                            let mut pf = sc.peer_flag.ptr; let mut es = seq; let mut mm = 1i32; let mut e = eps;
+                            let mut params = [
+                                &mut hio as *mut _ as *mut c_void, &mut xn as *mut _ as *mut c_void,
+                                &mut lb as *mut _ as *mut c_void, &mut pb as *mut _ as *mut c_void,
+                                &mut inj as *mut _ as *mut c_void, &mut nw as *mut _ as *mut c_void,
+                                &mut pf as *mut _ as *mut c_void, &mut es as *mut _ as *mut c_void,
+                                &mut mm as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.hc_combine_rms_norm_p2p_f16.launch((1, 4, 1), (256, 1, 1), 32, s, &mut params)?; }
+                            let mut wp = lw.mlp_hc.down_inj_packed.ptr; let mut dn = sc.hc_down.ptr;
+                            let mut io = sc.inj_buf.ptr; let mut gp = sc.hc_down_part.ptr; let mut gc = sc.hc_down_cnt.ptr;
+                            let mut pd = [
+                                &mut xn as *mut _ as *mut c_void, &mut wp as *mut _ as *mut c_void,
+                                &mut dn as *mut _ as *mut c_void, &mut io as *mut _ as *mut c_void,
+                                &mut gp as *mut _ as *mut c_void, &mut gc as *mut _ as *mut c_void,
+                                &mut mm as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.hc_down_silu_inj_m8_packed.launch((33, 2, 1), (256, 1, 1), 9232, s, &mut pd)?; }
+                            let mut wu = lw.mlp_hc.up_packed.ptr; let mut bo = sc.blk_in.ptr;
+                            let mut pu = [
+                                &mut dn as *mut _ as *mut c_void, &mut wu as *mut _ as *mut c_void,
+                                &mut xn as *mut _ as *mut c_void, &mut bo as *mut _ as *mut c_void,
+                                &mut mm as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.hc_up_mix_m8_packed.launch((128, 1, 1), (256, 1, 1), 9472, s, &mut pu)?; }
+                        }
+                        ev_e(&mut ev, 1, _t_hc1, s)?;
+                        // L39 MoE (m=1)
+                        blk_slot = blk_slot.wrapping_add(1);
+                        seq = seq.wrapping_add(1);
+                        let moe_peer_dst = self.peer_recv_blk_ptr + Self::blk_slot_off(blk_slot) as u64;
+                        let moe_local_src = sc.peer_recv_blk.ptr + Self::blk_slot_off(blk_slot) as u64;
+                        let mw = &lw.moe;
+                        let _t_m1 = ev_s(&ev, s)?;
+                        {
+                            let mut x = sc.blk_in.ptr; let mut rw = mw.router_sh_gu_w.ptr;
+                            let mut lg = sc.moe_logits.ptr; let mut si = sc.moe_sh_inter.ptr;
+                            let mut ss = sc.moe_sh_sig.ptr; let mut mm = 1i32;
+                            let mut p1 = [
+                                &mut x as *mut _ as *mut c_void, &mut rw as *mut _ as *mut c_void,
+                                &mut lg as *mut _ as *mut c_void, &mut si as *mut _ as *mut c_void,
+                                &mut ss as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.moe_router_shared_gu_fast_m8.launch((513, 1, 1), (128, 1, 1), 256, s, &mut p1)?; }
+                            let mut ti = sc.moe_topk_ids.ptr; let mut tw = sc.moe_topk_w.ptr;
+                            let mut ae = sc.moe_act_e.ptr; let mut ac = sc.moe_act_c.ptr;
+                            let mut asl = sc.moe_act_s.ptr; let mut na = sc.moe_n_act.ptr;
+                            let mut p2 = [
+                                &mut lg as *mut _ as *mut c_void, &mut ti as *mut _ as *mut c_void, &mut tw as *mut _ as *mut c_void,
+                                &mut ae as *mut _ as *mut c_void, &mut ac as *mut _ as *mut c_void,
+                                &mut asl as *mut _ as *mut c_void, &mut na as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.moe_softmax_topk8_plan_fast_m8.launch((1, 1, 1), (256, 1, 1), 1024, s, &mut p2)?; }
+                            let mut gc = mw.gate_codes.ptr; let mut gs = mw.gate_scales.ptr;
+                            let mut uc = mw.up_codes.ptr; let mut us = mw.up_scales.ptr;
+                            let mut io = sc.moe_inter.ptr; let mut il = I_LOCAL as i32;
+                            let mut p3 = [
+                                &mut x as *mut _ as *mut c_void, &mut gc as *mut _ as *mut c_void, &mut gs as *mut _ as *mut c_void,
+                                &mut uc as *mut _ as *mut c_void, &mut us as *mut _ as *mut c_void,
+                                &mut ae as *mut _ as *mut c_void, &mut ac as *mut _ as *mut c_void, &mut asl as *mut _ as *mut c_void,
+                                &mut na as *mut _ as *mut c_void, &mut io as *mut _ as *mut c_void, &mut il as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.moe_nvfp4_w13_swiglu_v2_m8.launch(((I_LOCAL / 16) as u32, 8, 1), (128, 1, 1), 2048, s, &mut p3)?; }
+                            let mut dc = mw.down_codes.ptr; let mut ds = mw.down_scales.ptr;
+                            let mut wd = mw.sh_down_packed.ptr;
+                            let mut gy = sc.moe_w2_gy.ptr; let mut gsh = sc.moe_w2_gsh.ptr; let mut gd = sc.moe_w2_gdone.ptr;
+                            let mut lo = sc.blk_out.ptr; let mut po = moe_peer_dst;
+                            let mut hd = H_DIM as i32; let mut n_rc: i32 = 4;
+                            let mut p4 = [
+                                &mut io as *mut _ as *mut c_void, &mut dc as *mut _ as *mut c_void, &mut ds as *mut _ as *mut c_void,
+                                &mut ae as *mut _ as *mut c_void, &mut ac as *mut _ as *mut c_void, &mut asl as *mut _ as *mut c_void,
+                                &mut na as *mut _ as *mut c_void, &mut tw as *mut _ as *mut c_void,
+                                &mut si as *mut _ as *mut c_void, &mut wd as *mut _ as *mut c_void, &mut ss as *mut _ as *mut c_void,
+                                &mut gy as *mut _ as *mut c_void, &mut gsh as *mut _ as *mut c_void, &mut gd as *mut _ as *mut c_void,
+                                &mut lo as *mut _ as *mut c_void, &mut po as *mut _ as *mut c_void,
+                                &mut mm as *mut _ as *mut c_void, &mut hd as *mut _ as *mut c_void, &mut il as *mut _ as *mut c_void,
+                                &mut n_rc as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.moe_nvfp4_w2_shared_grouped_p2p_m8.launch(((H_DIM / 16) as u32, (1 + n_rc) as u32, 1), (128, 1, 1), 5120, s, &mut p4)?; }
+                            k.p2p_signal(s, self.peer_flag_ptr, seq)?;
+                        }
+                        ev_e(&mut ev, 10, _t_m1, s)?;
+                        // final_hc (m=1) -> writes last token hidden state to sc.blk_in.ptr[0..H_DIM]!
+                        let _t_hc2 = ev_s(&ev, s)?;
+                        {
+                            let mut hio = h_last; let mut xn = sc.xn_buf.ptr;
+                            let mut lb = sc.blk_out.ptr; let mut pb = moe_local_src;
+                            let mut inj = sc.inj_buf.ptr; let mut nw = w.final_hc.norm_w.ptr;
+                            let mut pf = sc.peer_flag.ptr; let mut es = seq; let mut mm = 1i32; let mut e = eps;
+                            let mut params = [
+                                &mut hio as *mut _ as *mut c_void, &mut xn as *mut _ as *mut c_void,
+                                &mut lb as *mut _ as *mut c_void, &mut pb as *mut _ as *mut c_void,
+                                &mut inj as *mut _ as *mut c_void, &mut nw as *mut _ as *mut c_void,
+                                &mut pf as *mut _ as *mut c_void, &mut es as *mut _ as *mut c_void,
+                                &mut mm as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.hc_combine_rms_norm_p2p_f16.launch((1, 4, 1), (256, 1, 1), 32, s, &mut params)?; }
+                            let mut wp = w.final_hc.down_inj_packed.ptr; let mut dn = sc.hc_down.ptr;
+                            let mut io: CUdeviceptr = 0; let mut gp = sc.hc_down_part.ptr; let mut gc = sc.hc_down_cnt.ptr;
+                            let mut pd = [
+                                &mut xn as *mut _ as *mut c_void, &mut wp as *mut _ as *mut c_void,
+                                &mut dn as *mut _ as *mut c_void, &mut io as *mut _ as *mut c_void,
+                                &mut gp as *mut _ as *mut c_void, &mut gc as *mut _ as *mut c_void,
+                                &mut mm as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.hc_down_silu_inj_m8_packed.launch((32, 2, 1), (256, 1, 1), 9232, s, &mut pd)?; }
+                            let mut wu = w.final_hc.up_packed.ptr; let mut bo = sc.blk_in.ptr;
+                            let mut pu = [
+                                &mut dn as *mut _ as *mut c_void, &mut wu as *mut _ as *mut c_void,
+                                &mut xn as *mut _ as *mut c_void, &mut bo as *mut _ as *mut c_void,
+                                &mut mm as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.hc_up_mix_m8_packed.launch((128, 1, 1), (256, 1, 1), 9472, s, &mut pu)?; }
+                        }
+                        ev_e(&mut ev, 1, _t_hc2, s)?;
+                        l39_finished_final = true;
+                        break;
+                    }
                     let _t_qo = ev_s(&ev, s)?;
-                    if m > 16 {
+                    if p2p_inflight { s.wait_event(p2p_done_ev)?; p2p_inflight = false; }
+                    if pipe_slices > 1 {
+                        attn_slices = pipe_slices;
+                        attn_base_seq = seq;
+                        let mut c_idx = 0usize;
+                        let mut r_off = 0usize;
+                        while r_off < m_u && c_idx < pipe_slices {
+                            let rm = (m_u - r_off).min(pipe_slice_m);
+                            let byte_off = (r_off * H_DIM * 2) as u64;
+                            let bytes = rm * H_DIM * 2;
+                            seq = seq.wrapping_add(1);
+                            k.linear_f16(s, sc.qsa_ao.ptr + byte_off, qw.o_proj_w.ptr, sc.blk_out.ptr + byte_off, 0, rm as i32, H_DIM as i32, 2048)?;
+                            p2p_ev[c_idx].record(s)?;
+                            p2p_s.wait_event(&p2p_ev[c_idx])?;
+                            DeviceBuf::copy_dtod_async(attn_peer_dst + byte_off, sc.blk_out.ptr + byte_off, bytes, p2p_s)?;
+                            DeviceBuf::copy_dtod_async(self.peer_flag_ptr, sc.p2p_seq_table.ptr + ((seq & 0xFFFF) as u64) * 4, 4, p2p_s)?;
+                            r_off += rm;
+                            c_idx += 1;
+                        }
+                        p2p_done_ev.record(p2p_s)?;
+                        p2p_inflight = true;
+                    } else if m > 16 {
+                        seq = seq.wrapping_add(1);
                         k.linear_f16(s, sc.qsa_ao.ptr, qw.o_proj_w.ptr, sc.blk_out.ptr, 0, m, H_DIM as i32, 2048)?;
-                        DeviceBuf::copy_dtod_async(attn_peer_dst, sc.blk_out.ptr, (m as usize) * H_DIM * 2, s)?;
+                        DeviceBuf::copy_dtod_async(attn_peer_dst, sc.blk_out.ptr, m_u * H_DIM * 2, s)?;
+                        k.p2p_signal(s, self.peer_flag_ptr, seq)?;
                     } else {
+                        seq = seq.wrapping_add(1);
                         k.linear_f16(s, sc.qsa_ao.ptr, qw.o_proj_w.ptr, sc.blk_out.ptr, attn_peer_dst, m, H_DIM as i32, 2048)?;
+                        k.p2p_signal(s, self.peer_flag_ptr, seq)?;
                     }
                     ev_e(&mut ev, 5, _t_qo, s)?;
                     qsa_idx += 1;
                 }
             }
-            k.p2p_signal(s, self.peer_flag_ptr, seq)?;
-            has_pending = true;
 
-            run_hc_pre(&lw.mlp_hc, sc.peer_recv_blk.ptr + Self::blk_slot_off(seq) as u64, seq, has_pending, &mut ev)?;
-            seq = seq.wrapping_add(1);
-            let moe_peer_dst = self.peer_recv_blk_ptr + Self::blk_slot_off(seq) as u64;
+            if attn_slices > 1 {
+                let mut r_off = 0usize;
+                let mut c_idx = 0usize;
+                while r_off < m_u && c_idx < attn_slices {
+                    let rm = (m_u - r_off).min(pipe_slice_m);
+                    let seq_c = attn_base_seq.wrapping_add((c_idx + 1) as u32);
+                    run_hc_pre_slice(&lw.mlp_hc, attn_local_src, r_off, rm as i32, seq_c, true, &mut ev)?;
+                    r_off += rm;
+                    c_idx += 1;
+                }
+            } else {
+                run_hc_pre_slice(&lw.mlp_hc, attn_local_src, 0, m, seq, true, &mut ev)?;
+            }
+            blk_slot = blk_slot.wrapping_add(1);
+            let moe_blk_slot = blk_slot;
+            let moe_peer_dst = self.peer_recv_blk_ptr + Self::blk_slot_off(moe_blk_slot) as u64;
             let mw = &lw.moe;
             let _t_mr = ev_s(&ev, s)?;
             k.linear_f16(s, sc.blk_in.ptr, mw.router_sh_gu_w.ptr, sc.moe_rsh_raw.ptr, 0, m, 776, H_DIM as i32)?;
@@ -1587,9 +1966,9 @@ impl RankState {
                 if use_bm16 {
                     unsafe { k.moe_nvfp4_w13_swiglu_hmma_prefill_bm16.launch((max_tiles, (I_LOCAL / 64) as u32, 1), (128, 1, 1), 23040, s, &mut params)?; }
                 } else if use_bm32 {
-                    unsafe { k.moe_nvfp4_w13_swiglu_hmma_prefill_bm32.launch((max_tiles, (I_LOCAL / 32) as u32, 1), (128, 1, 1), 15360, s, &mut params)?; }
+                    unsafe { k.moe_nvfp4_w13_swiglu_hmma_prefill_bm32.launch((max_tiles, (I_LOCAL / 64) as u32, 1), (256, 1, 1), 25600, s, &mut params)?; }
                 } else {
-                    unsafe { k.moe_nvfp4_w13_swiglu_hmma_prefill.launch((max_tiles, (I_LOCAL / 32) as u32, 1), (128, 1, 1), 20480, s, &mut params)?; }
+                    unsafe { k.moe_nvfp4_w13_swiglu_hmma_prefill.launch((max_tiles, (I_LOCAL / 64) as u32, 1), (256, 1, 1), 30720, s, &mut params)?; }
                 }
             }
             ev_e(&mut ev, 9, _t_mw13, s)?;
@@ -1616,32 +1995,86 @@ impl RankState {
                 }
             }
             k.linear_f16(s, sc.moe_sh_inter_pre.ptr, mw.sh_down_w.ptr, sc.moe_sh_out_pre.ptr, 0, m, H_DIM as i32, I_LOCAL as i32)?;
-            {
-                let mut wt = sc.moe_w2_tmp.ptr;
-                let mut tw = sc.moe_topk_w.ptr; let mut so = sc.moe_sh_out_pre.ptr;
-                let mut ss = sc.moe_sh_sig_pre.ptr; let mut lo = sc.blk_out.ptr;
-                let mut po = if m > 16 { 0u64 } else { moe_peer_dst }; let mut mm = m; let mut hd = H_DIM as i32;
-                let mut params = [
-                    &mut wt as *mut _ as *mut c_void, &mut tw as *mut _ as *mut c_void,
-                    &mut so as *mut _ as *mut c_void, &mut ss as *mut _ as *mut c_void,
-                    &mut lo as *mut _ as *mut c_void, &mut po as *mut _ as *mut c_void,
-                    &mut mm as *mut _ as *mut c_void, &mut hd as *mut _ as *mut c_void,
-                ];
-                unsafe { k.moe_reduce_8_shared_p2p_f16.launch((m as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
+            if p2p_inflight { s.wait_event(p2p_done_ev)?; p2p_inflight = false; }
+            if pipe_slices > 1 {
+                pending_slices = pipe_slices;
+                pending_slice_m = pipe_slice_m;
+                pending_base_seq = seq;
+                pending_blk_slot = moe_blk_slot;
+                let mut c_idx = 0usize;
+                let mut r_off = 0usize;
+                while r_off < m_u && c_idx < pipe_slices {
+                    let rm = (m_u - r_off).min(pipe_slice_m);
+                    let byte_off = (r_off * H_DIM * 2) as u64;
+                    let bytes = rm * H_DIM * 2;
+                    seq = seq.wrapping_add(1);
+                    {
+                        let mut wt = sc.moe_w2_tmp.ptr + (r_off * 8 * H_DIM * 2) as u64;
+                        let mut tw = sc.moe_topk_w.ptr + (r_off * 8 * 4) as u64;
+                        let mut so = sc.moe_sh_out_pre.ptr + byte_off;
+                        let mut ss = sc.moe_sh_sig_pre.ptr + (r_off * 4) as u64;
+                        let mut lo = sc.blk_out.ptr + byte_off;
+                        let mut po = 0u64; let mut mm = rm as i32; let mut hd = H_DIM as i32;
+                        let mut params = [
+                            &mut wt as *mut _ as *mut c_void, &mut tw as *mut _ as *mut c_void,
+                            &mut so as *mut _ as *mut c_void, &mut ss as *mut _ as *mut c_void,
+                            &mut lo as *mut _ as *mut c_void, &mut po as *mut _ as *mut c_void,
+                            &mut mm as *mut _ as *mut c_void, &mut hd as *mut _ as *mut c_void,
+                        ];
+                        unsafe { k.moe_reduce_8_shared_p2p_f16.launch((rm as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
+                    }
+                    p2p_ev[c_idx].record(s)?;
+                    p2p_s.wait_event(&p2p_ev[c_idx])?;
+                    DeviceBuf::copy_dtod_async(moe_peer_dst + byte_off, sc.blk_out.ptr + byte_off, bytes, p2p_s)?;
+                    DeviceBuf::copy_dtod_async(self.peer_flag_ptr, sc.p2p_seq_table.ptr + ((seq & 0xFFFF) as u64) * 4, 4, p2p_s)?;
+                    r_off += rm;
+                    c_idx += 1;
+                }
+                p2p_done_ev.record(p2p_s)?;
+                p2p_inflight = true;
+            } else {
+                pending_slices = 1;
+                pending_blk_slot = moe_blk_slot;
+                seq = seq.wrapping_add(1);
+                {
+                    let mut wt = sc.moe_w2_tmp.ptr;
+                    let mut tw = sc.moe_topk_w.ptr; let mut so = sc.moe_sh_out_pre.ptr;
+                    let mut ss = sc.moe_sh_sig_pre.ptr; let mut lo = sc.blk_out.ptr;
+                    let mut po = if m > 16 { 0u64 } else { moe_peer_dst }; let mut mm = m; let mut hd = H_DIM as i32;
+                    let mut params = [
+                        &mut wt as *mut _ as *mut c_void, &mut tw as *mut _ as *mut c_void,
+                        &mut so as *mut _ as *mut c_void, &mut ss as *mut _ as *mut c_void,
+                        &mut lo as *mut _ as *mut c_void, &mut po as *mut _ as *mut c_void,
+                        &mut mm as *mut _ as *mut c_void, &mut hd as *mut _ as *mut c_void,
+                    ];
+                    unsafe { k.moe_reduce_8_shared_p2p_f16.launch((m as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
+                }
+                if m > 16 {
+                    p2p_ev[0].record(s)?;
+                    p2p_s.wait_event(&p2p_ev[0])?;
+                    DeviceBuf::copy_dtod_async(moe_peer_dst, sc.blk_out.ptr, m_u * H_DIM * 2, p2p_s)?;
+                    DeviceBuf::copy_dtod_async(self.peer_flag_ptr, sc.p2p_seq_table.ptr + ((seq & 0xFFFF) as u64) * 4, 4, p2p_s)?;
+                    p2p_done_ev.record(p2p_s)?;
+                    p2p_inflight = true;
+                } else {
+                    k.p2p_signal(s, self.peer_flag_ptr, seq)?;
+                }
             }
-            if m > 16 {
-                DeviceBuf::copy_dtod_async(moe_peer_dst, sc.blk_out.ptr, (m as usize) * H_DIM * 2, s)?;
-            }
-            k.p2p_signal(s, self.peer_flag_ptr, seq)?;
             ev_e(&mut ev, 10, _t_mw2, s)?;
             has_pending = true;
         }
 
         let mut _t_lm: Option<CudaEvent> = None;
         if compute_last_logits || compute_last_logits_f16 {
-            run_hc_pre(&w.final_hc, sc.peer_recv_blk.ptr + Self::blk_slot_off(seq) as u64, seq, has_pending, &mut ev)?;
-            _t_lm = ev_s(&ev, s)?;
-            let last_x = sc.blk_in.ptr + ((m - 1) as u64) * (H_DIM as u64) * 2;
+            let last_x = if l39_finished_final {
+                _t_lm = ev_s(&ev, s)?;
+                sc.blk_in.ptr
+            } else {
+                let peer_base = sc.peer_recv_blk.ptr + Self::blk_slot_off(pending_blk_slot) as u64;
+                run_hc_pre_slice(&w.final_hc, peer_base, 0, m, seq, has_pending, &mut ev)?;
+                _t_lm = ev_s(&ev, s)?;
+                sc.blk_in.ptr + ((m - 1) as u64) * (H_DIM as u64) * 2
+            };
             if compute_last_logits_f16 {
                 k.linear_f16_m16(s, last_x, w.lm_head_w.ptr, sc.lm_logits_f16.ptr, 0, 1, VOCAB_LOCAL as i32, H_DIM as i32, sc.splitk_f32.ptr, 1)?;
             }
@@ -1691,6 +2124,7 @@ impl RankState {
             let _ = has_pending;
         }
         if compute_last_logits || compute_last_logits_f16 { ev_e(&mut ev, 12, _t_lm, s)?; }
+        if p2p_inflight { s.wait_event(p2p_done_ev)?; }
         self.seq_counter = seq;
         Ok(())
     }
@@ -1777,29 +2211,29 @@ impl RankState {
 
         let e_emb = ev_s(s)?;
         seq = seq.wrapping_add(1);
-        let hc_off = Self::hc_slot_off(seq);
+        let blk_off = Self::blk_slot_off(seq);
         {
             let mut tbl = w.embed_w.ptr; let mut tids = sc.tok_ids.ptr;
-            let mut hout = sc.h_buf.ptr; let mut pout = self.peer_recv_hc_ptr + hc_off as u64;
+            let mut lout = sc.blk_out.ptr; let mut pout = self.peer_recv_blk_ptr + blk_off as u64;
             let mut mm = m; let mut vs = w.vocab_start as i32; let mut vl = VOCAB_LOCAL as i32;
             let mut params = [
                 &mut tbl as *mut _ as *mut c_void, &mut tids as *mut _ as *mut c_void,
-                &mut hout as *mut _ as *mut c_void, &mut pout as *mut _ as *mut c_void,
+                &mut lout as *mut _ as *mut c_void, &mut pout as *mut _ as *mut c_void,
                 &mut mm as *mut _ as *mut c_void, &mut vs as *mut _ as *mut c_void,
                 &mut vl as *mut _ as *mut c_void,
             ];
-            unsafe { k.hc_embed_init_f16.launch((m as u32, 4, 1), (256, 1, 1), 0, s, &mut params)?; }
+            unsafe { k.hc_embed_local_f16.launch((m as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
         }
         k.p2p_signal(s, self.peer_flag_ptr, seq)?;
         {
-            let mut lio = sc.h_buf.ptr; let mut pin = sc.peer_recv_hc.ptr + hc_off as u64;
-            let mut pf = sc.peer_flag.ptr; let mut es = seq; let mut tu4 = m * (HC_DIM as i32 / 8);
+            let mut lin = sc.blk_out.ptr; let mut pin = sc.peer_recv_blk.ptr + blk_off as u64;
+            let mut hout = sc.h_buf.ptr; let mut pf = sc.peer_flag.ptr; let mut es = seq; let mut mm = m;
             let mut params = [
-                &mut lio as *mut _ as *mut c_void, &mut pin as *mut _ as *mut c_void,
-                &mut pf as *mut _ as *mut c_void, &mut es as *mut _ as *mut c_void,
-                &mut tu4 as *mut _ as *mut c_void,
+                &mut lin as *mut _ as *mut c_void, &mut pin as *mut _ as *mut c_void,
+                &mut hout as *mut _ as *mut c_void, &mut pf as *mut _ as *mut c_void,
+                &mut es as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void,
             ];
-            unsafe { k.p2p_wait_and_add_f16.launch((((tu4 + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
+            unsafe { k.hc_embed_add_broadcast_p2p_f16.launch((m as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
         }
         ev_e(ev, 0, e_emb, s)?;
 
@@ -2341,12 +2775,14 @@ impl Tp2Engine {
             pack_hc(k, s, &w.final_hc)?;
             s.sync()
         };
-        let r0_hc = sr0.peer_recv_hc.ptr;
         let r0_blk = sr0.peer_recv_blk.ptr;
         let r0_flag = sr0.peer_flag.ptr;
         let r0_av = sr0.peer_arg_val.ptr;
         let r0_ai = sr0.peer_arg_id.ptr;
         c0.bind()?;
+        let p2p_s0 = CudaStream::new()?;
+        let p2p_ev0 = [CudaEvent::new(false)?, CudaEvent::new(false)?, CudaEvent::new(false)?, CudaEvent::new(false)?];
+        let p2p_done0 = CudaEvent::new(false)?;
         let lh0 = PinnedBuf::alloc(8 * VOCAB_LOCAL)?;
         let gm0 = PinnedBuf::alloc(8)?;
         let se0 = PinnedBuf::alloc(8)?;
@@ -2355,6 +2791,9 @@ impl Tp2Engine {
         let cv0 = PinnedBuf::alloc(8 * LM_FILTER_MAX_CANDS)?;
         let ot0 = PinnedBuf::alloc(8)?;
         c1.bind()?;
+        let p2p_s1 = CudaStream::new()?;
+        let p2p_ev1 = [CudaEvent::new(false)?, CudaEvent::new(false)?, CudaEvent::new(false)?, CudaEvent::new(false)?];
+        let p2p_done1 = CudaEvent::new(false)?;
         let lh1 = PinnedBuf::alloc(8 * VOCAB_LOCAL)?;
         let gm1 = PinnedBuf::alloc(8)?;
         let se1 = PinnedBuf::alloc(8)?;
@@ -2363,8 +2802,8 @@ impl Tp2Engine {
         let cv1 = PinnedBuf::alloc(8 * LM_FILTER_MAX_CANDS)?;
         let ot1 = PinnedBuf::alloc(8)?;
         let r0 = RankState {
-            rank: 0, ctx: c0, stream: s0, kernels: k0, weights: w0,
-            peer_recv_hc_ptr: sr1.peer_recv_hc.ptr,
+            rank: 0, ctx: c0, stream: s0, p2p_stream: p2p_s0, p2p_ev: p2p_ev0, p2p_done_ev: p2p_done0,
+            kernels: k0, weights: w0,
             peer_recv_blk_ptr: sr1.peer_recv_blk.ptr,
             peer_flag_ptr: sr1.peer_flag.ptr,
             peer_arg_val_ptr: sr1.peer_arg_val.ptr,
@@ -2374,10 +2813,11 @@ impl Tp2Engine {
             lm_gmax_host: gm0, lm_se_host: se0, lm_cnt_host: cn0,
             lm_cids_host: ci0, lm_cvals_host: cv0, out_tok_host: ot0,
             batch_graphs: HashMap::new(),
+            prefill_m8_graphs: HashMap::new(),
         };
         let r1 = RankState {
-            rank: 1, ctx: c1, stream: s1, kernels: k1, weights: w1,
-            peer_recv_hc_ptr: r0_hc,
+            rank: 1, ctx: c1, stream: s1, p2p_stream: p2p_s1, p2p_ev: p2p_ev1, p2p_done_ev: p2p_done1,
+            kernels: k1, weights: w1,
             peer_recv_blk_ptr: r0_blk,
             peer_flag_ptr: r0_flag,
             peer_arg_val_ptr: r0_av,
@@ -2387,6 +2827,7 @@ impl Tp2Engine {
             lm_gmax_host: gm1, lm_se_host: se1, lm_cnt_host: cn1,
             lm_cids_host: ci1, lm_cvals_host: cv1, out_tok_host: ot1,
             batch_graphs: HashMap::new(),
+            prefill_m8_graphs: HashMap::new(),
         };
         r0.ctx.bind()?; pack_rank(&r0.kernels, &r0.stream, &r0.weights, &r0.scratch)?;
         r1.ctx.bind()?; pack_rank(&r1.kernels, &r1.stream, &r1.weights, &r1.scratch)?;
@@ -3405,6 +3846,14 @@ impl Tp2Engine {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PendingDFlashPush {
+    pub slot: usize,
+    pub start_pos: i32,
+    pub m: i32,
+    pub from_m8: bool,
+}
+
 impl Tp2Engine {
 
     // ==================== PHASE 4C: Prefix Cache, Continuous Batching, Sampled DFlash2 ====================
@@ -3490,10 +3939,6 @@ impl Tp2Engine {
         crate::prefix_cache::RankStatePool::copy_partial_kv_block(&self.r0.scratch, src_blk, dst_blk, tail_len, &self.r0.stream)?;
         self.r1.ctx.bind()?;
         crate::prefix_cache::RankStatePool::copy_partial_kv_block(&self.r1.scratch, src_blk, dst_blk, tail_len, &self.r1.stream)?;
-        self.r0.ctx.bind()?;
-        self.r0.stream.sync()?;
-        self.r1.ctx.bind()?;
-        self.r1.stream.sync()?;
         Ok(())
     }
 
@@ -3550,7 +3995,99 @@ impl Tp2Engine {
         self.prefill_tokens_slot_cancel(slot, tokens, start_pos, prev_ctx, bt, compute_last_argmax, compute_last_logits_f16, capture_aux, || false)
     }
 
+    /// Pre-capture small-M prefill CUDA graphs (`m = 1..=8`, dense greedy + sampled) at server startup
+    /// so the very first `N = 1..8` request never incurs a cold ~250ms graph capture stall.
+    pub fn warmup_prefill_m8_graphs(&mut self) -> Result<(), String> {
+        let ple_ptr = self.ple_uva.as_ref().unwrap().dev_ptr;
+        let has_df = self.r0.dflash.is_some();
+        let aux_modes: &[bool] = if has_df { &[true, false] } else { &[false] };
+        for &chunk_aux in aux_modes {
+            for &do_log in &[false, true] {
+                for m in 1..=8i32 {
+                    let key = (m, false, do_log, chunk_aux);
+                    if self.r0.prefill_m8_graphs.contains_key(&key)
+                        && self.r1.prefill_m8_graphs.contains_key(&key)
+                    {
+                        continue;
+                    }
+                    self.r0.seq_counter = 0;
+                    self.r1.seq_counter = 0;
+                    let r0 = &mut self.r0;
+                    let r1 = &mut self.r1;
+                    let (g0, g1) = std::thread::scope(|sc| {
+                        let h0 = sc.spawn(move || -> Result<CudaGraphExec, String> {
+                            r0.ctx.bind()?;
+                            r0.stream.sync()?;
+                            r0.stream.begin_capture()?;
+                            r0.enqueue_forward_m8_batch(ple_ptr, 1, m, false, false, chunk_aux, true, false, do_log)?;
+                            r0.stream.end_capture()
+                        });
+                        let h1 = sc.spawn(move || -> Result<CudaGraphExec, String> {
+                            r1.ctx.bind()?;
+                            r1.stream.sync()?;
+                            r1.stream.begin_capture()?;
+                            r1.enqueue_forward_m8_batch(ple_ptr, 1, m, false, false, chunk_aux, true, false, do_log)?;
+                            r1.stream.end_capture()
+                        });
+                        (h0.join().unwrap(), h1.join().unwrap())
+                    });
+                    self.r0.prefill_m8_graphs.insert(key, g0?);
+                    self.r1.prefill_m8_graphs.insert(key, g1?);
+                }
+            }
+        }
+        self.reset()
+    }
+
+    pub fn flush_pending_dflash_push(&mut self, push: Option<PendingDFlashPush>) -> Result<(), String> {
+        let Some(p) = push else { return Ok(()); };
+        let r0 = &self.r0;
+        let r1 = &self.r1;
+        let (e0, e1) = std::thread::scope(|sc| {
+            let run_r = |r: &RankState| -> Result<(), String> {
+                r.ctx.bind()?;
+                if let Some(df) = &r.dflash {
+                    if p.from_m8 {
+                        crate::dflash::enqueue_push_context_from_ptr_kv(
+                            &r.kernels, &r.stream, df, df.scratch.kv_ptr_for_slot(p.slot),
+                            df.scratch.aux_tap_buf.ptr, 0, p.start_pos, p.m,
+                        )?;
+                    } else {
+                        crate::dflash::enqueue_push_context_prefill_kv(
+                            &r.kernels, &r.stream, df, df.scratch.kv_ptr_for_slot(p.slot), p.start_pos, p.m,
+                        )?;
+                    }
+                    r.stream.sync()?;
+                }
+                Ok(())
+            };
+            let h0 = sc.spawn(move || run_r(r0));
+            let h1 = sc.spawn(move || run_r(r1));
+            (h0.join().unwrap(), h1.join().unwrap())
+        });
+        e0?; e1?;
+        Ok(())
+    }
+
     pub fn prefill_tokens_slot_cancel<F: Fn() -> bool>(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        start_pos: i32,
+        prev_ctx: [i32; 2],
+        bt: &[i32; 32],
+        compute_last_argmax: bool,
+        compute_last_logits_f16: bool,
+        capture_aux: bool,
+        is_cancelled: F,
+    ) -> Result<(i32, [i32; 2]), String> {
+        let (tok, pctx, _) = self.prefill_tokens_slot_cancel_ex(
+            slot, tokens, start_pos, prev_ctx, bt, compute_last_argmax, compute_last_logits_f16, capture_aux, false, is_cancelled,
+        )?;
+        Ok((tok, pctx))
+    }
+
+    pub fn prefill_tokens_slot_cancel_ex<F: Fn() -> bool>(
         &mut self,
         slot: usize,
         tokens: &[i32],
@@ -3560,18 +4097,20 @@ impl Tp2Engine {
         compute_last_argmax: bool,
         compute_last_logits_f16: bool,
         capture_aux: bool,
+        defer_last_dflash: bool,
         is_cancelled: F,
-    ) -> Result<(i32, [i32; 2]), String> {
+    ) -> Result<(i32, [i32; 2], Option<PendingDFlashPush>), String> {
         if tokens.is_empty() {
             return Err("prefill_tokens_slot_cancel: empty token slice".into());
         }
         let ple_ptr = self.ple_uva.as_ref().unwrap().dev_ptr;
         let seg_end_pos = (start_pos as usize) + tokens.len();
         let aux_keep_from = seg_end_pos.saturating_sub(crate::dflash::DF_WINDOW);
-        let step_cap = if tokens.len() <= 16 { 8 } else { MAX_BATCH_TOKENS };
+        let step_cap = if tokens.len() <= 8 { 8 } else { MAX_BATCH_TOKENS };
         let mut pos = start_pos;
         let mut i = 0usize;
         let mut last_tok = 0i32;
+        let mut pending_df: Option<PendingDFlashPush> = None;
         while i < tokens.len() {
             if is_cancelled() {
                 return Err("request cancelled during prefill".into());
@@ -3603,6 +4142,42 @@ impl Tp2Engine {
             let do_arg = is_last && compute_last_argmax;
             let do_log = is_last && compute_last_logits_f16;
             let use_m8_fast = m <= 8 && !(do_arg && do_log);
+            let is_sparse_m8 = max_kv_pos >= 4096;
+            let push_df_now = chunk_aux && !(is_last && defer_last_dflash);
+            if chunk_aux && is_last && defer_last_dflash {
+                pending_df = Some(PendingDFlashPush { slot, start_pos: pos, m, from_m8: use_m8_fast });
+            }
+
+            // Capture CUDA graph for small-M prefill (m = 1..=8) lazily so N=1..8 runs with ZERO CPU launch overhead!
+            let m8_key = (m, is_sparse_m8, do_log, chunk_aux);
+            if use_m8_fast
+                && (!self.r0.prefill_m8_graphs.contains_key(&m8_key)
+                    || !self.r1.prefill_m8_graphs.contains_key(&m8_key))
+            {
+                self.r0.seq_counter = 0;
+                self.r1.seq_counter = 0;
+                let r0 = &mut self.r0;
+                let r1 = &mut self.r1;
+                let (g0, g1) = std::thread::scope(|sc| {
+                    let h0 = sc.spawn(move || -> Result<CudaGraphExec, String> {
+                        r0.ctx.bind()?;
+                        r0.stream.sync()?;
+                        r0.stream.begin_capture()?;
+                        r0.enqueue_forward_m8_batch(ple_ptr, 1, m, false, false, chunk_aux, true, is_sparse_m8, do_log)?;
+                        r0.stream.end_capture()
+                    });
+                    let h1 = sc.spawn(move || -> Result<CudaGraphExec, String> {
+                        r1.ctx.bind()?;
+                        r1.stream.sync()?;
+                        r1.stream.begin_capture()?;
+                        r1.enqueue_forward_m8_batch(ple_ptr, 1, m, false, false, chunk_aux, true, is_sparse_m8, do_log)?;
+                        r1.stream.end_capture()
+                    });
+                    (h0.join().unwrap(), h1.join().unwrap())
+                });
+                self.r0.prefill_m8_graphs.insert(m8_key, g0?);
+                self.r1.prefill_m8_graphs.insert(m8_key, g1?);
+            }
 
             // Prevent 32-bit monotonic seq_counter wraparound in long-term uptime!
             self.r0.seq_counter = 0;
@@ -3647,9 +4222,10 @@ impl Tp2Engine {
                 let h0 = sc.spawn(move || -> Result<(), String> {
                     upload_r(r0)?;
                     b0.wait();
+                    let d = catrt_cuda::driver()?;
                     if use_m8_fast {
-                        r0.enqueue_forward_m8_batch(ple_ptr, 1, m, false, false, chunk_aux, true, max_kv_pos >= 4096, do_log)?;
-                        if chunk_aux {
+                        r0.prefill_m8_graphs.get(&m8_key).unwrap().launch(&r0.stream)?;
+                        if push_df_now {
                             if let Some(df) = &r0.dflash {
                                 crate::dflash::enqueue_push_context_from_ptr_kv(
                                     &r0.kernels, &r0.stream, df, df.scratch.kv_ptr_for_slot(slot),
@@ -3659,10 +4235,38 @@ impl Tp2Engine {
                         }
                     } else {
                         r0.enqueue_forward_prefill_slot_ev(ple_ptr, slot, m, max_kv_pos, do_arg, do_log, chunk_aux, None)?;
-                        if chunk_aux {
+                        if push_df_now {
                             if let Some(df) = &r0.dflash {
                                 crate::dflash::enqueue_push_context_prefill_kv(&r0.kernels, &r0.stream, df, df.scratch.kv_ptr_for_slot(slot), pos, m)?;
                             }
+                        }
+                    }
+                    if do_arg {
+                        let n_read = if use_m8_fast { m as usize } else { 1 };
+                        unsafe {
+                            catrt_cuda::check(
+                                (d.cuMemcpyDtoHAsync_v2)(
+                                    r0.out_tok_host.host_ptr as *mut c_void,
+                                    r0.scratch.out_tok_ids.ptr,
+                                    n_read * 4,
+                                    r0.stream.raw,
+                                ),
+                                "dtoh prefill arg0",
+                            )?;
+                        }
+                    }
+                    if do_log {
+                        let row_off = if use_m8_fast { ((m as usize - 1) * VOCAB_LOCAL * 2) as u64 } else { 0 };
+                        unsafe {
+                            catrt_cuda::check(
+                                (d.cuMemcpyDtoHAsync_v2)(
+                                    r0.lm_logits_host.host_ptr as *mut c_void,
+                                    r0.scratch.lm_logits_f16.ptr + row_off,
+                                    VOCAB_LOCAL * 2,
+                                    r0.stream.raw,
+                                ),
+                                "dtoh prefill logits0",
+                            )?;
                         }
                     }
                     r0.stream.sync()
@@ -3670,9 +4274,10 @@ impl Tp2Engine {
                 let h1 = sc.spawn(move || -> Result<(), String> {
                     upload_r(r1)?;
                     bar.wait();
+                    let d = catrt_cuda::driver()?;
                     if use_m8_fast {
-                        r1.enqueue_forward_m8_batch(ple_ptr, 1, m, false, false, chunk_aux, true, max_kv_pos >= 4096, do_log)?;
-                        if chunk_aux {
+                        r1.prefill_m8_graphs.get(&m8_key).unwrap().launch(&r1.stream)?;
+                        if push_df_now {
                             if let Some(df) = &r1.dflash {
                                 crate::dflash::enqueue_push_context_from_ptr_kv(
                                     &r1.kernels, &r1.stream, df, df.scratch.kv_ptr_for_slot(slot),
@@ -3682,10 +4287,24 @@ impl Tp2Engine {
                         }
                     } else {
                         r1.enqueue_forward_prefill_slot_ev(ple_ptr, slot, m, max_kv_pos, do_arg, do_log, chunk_aux, None)?;
-                        if chunk_aux {
+                        if push_df_now {
                             if let Some(df) = &r1.dflash {
                                 crate::dflash::enqueue_push_context_prefill_kv(&r1.kernels, &r1.stream, df, df.scratch.kv_ptr_for_slot(slot), pos, m)?;
                             }
+                        }
+                    }
+                    if do_log {
+                        let row_off = if use_m8_fast { ((m as usize - 1) * VOCAB_LOCAL * 2) as u64 } else { 0 };
+                        unsafe {
+                            catrt_cuda::check(
+                                (d.cuMemcpyDtoHAsync_v2)(
+                                    r1.lm_logits_host.host_ptr as *mut c_void,
+                                    r1.scratch.lm_logits_f16.ptr + row_off,
+                                    VOCAB_LOCAL * 2,
+                                    r1.stream.raw,
+                                ),
+                                "dtoh prefill logits1",
+                            )?;
                         }
                     }
                     r1.stream.sync()
@@ -3694,44 +4313,15 @@ impl Tp2Engine {
             });
             e0?; e1?;
             if do_arg {
-                let mut out = [0i32; 8];
                 let n_read = if use_m8_fast { m as usize } else { 1 };
-                self.r0.ctx.bind()?;
-                self.r0.scratch.out_tok_ids.copy_to_host(&mut out[..n_read])?;
-                last_tok = out[n_read - 1];
-            }
-            if do_log {
-                let row_off = if use_m8_fast { ((m as usize - 1) * VOCAB_LOCAL * 2) as u64 } else { 0 };
-                let d = catrt_cuda::driver()?;
-                self.r0.ctx.bind()?;
-                unsafe {
-                    catrt_cuda::check(
-                        (d.cuMemcpyDtoH_v2)(
-                            self.r0.lm_logits_host.host_ptr as *mut c_void,
-                            self.r0.scratch.lm_logits_f16.ptr + row_off,
-                            VOCAB_LOCAL * 2,
-                        ),
-                        "dtoh prefill logits0",
-                    )?;
-                }
-                self.r1.ctx.bind()?;
-                unsafe {
-                    catrt_cuda::check(
-                        (d.cuMemcpyDtoH_v2)(
-                            self.r1.lm_logits_host.host_ptr as *mut c_void,
-                            self.r1.scratch.lm_logits_f16.ptr + row_off,
-                            VOCAB_LOCAL * 2,
-                        ),
-                        "dtoh prefill logits1",
-                    )?;
-                }
+                last_tok = self.r0.out_tok_host.as_slice()[n_read - 1];
             }
             let len = chunk.len();
             prev_ctx = if len >= 2 { [chunk[len - 2], chunk[len - 1]] } else { [prev_ctx[1], chunk[0]] };
             pos += m;
             i = end;
         }
-        Ok((last_tok, prev_ctx))
+        Ok((last_tok, prev_ctx, pending_df))
     }
 
     /// Prefix-cached prefill with full `4096`-block AND COW partial-tail caching!
@@ -3768,6 +4358,24 @@ impl Tp2Engine {
         prefix_hint: Option<usize>,
         is_cancelled: F,
     ) -> Result<(i32, [i32; 32], usize, [i32; 2], bool), String> {
+        let (tok, bt, cl, pc, df_ready, pending) = self.prefill_with_cache_deferred(
+            slot, tokens, compute_last_argmax, compute_last_logits_f16, capture_aux, prefix_hint, false, is_cancelled,
+        )?;
+        self.flush_pending_dflash_push(pending)?;
+        Ok((tok, bt, cl, pc, df_ready))
+    }
+
+    pub fn prefill_with_cache_deferred<F: Fn() -> bool>(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        compute_last_argmax: bool,
+        compute_last_logits_f16: bool,
+        capture_aux: bool,
+        prefix_hint: Option<usize>,
+        defer_last_dflash: bool,
+        is_cancelled: F,
+    ) -> Result<(i32, [i32; 32], usize, [i32; 2], bool, Option<PendingDFlashPush>), String> {
         if tokens.is_empty() {
             return Err("prefill_with_cache_hint: empty prompt".into());
         }
@@ -3777,7 +4385,7 @@ impl Tp2Engine {
         }
 
         let mut bt = [-1i32; 32];
-        let run_res = (|| -> Result<(i32, usize, [i32; 2], bool), String> {
+        let run_res = (|| -> Result<(i32, usize, [i32; 2], bool, Option<PendingDFlashPush>), String> {
             let mut start_pos = 0usize;
             let mut prev_ctx = [EOS_TOKEN_ID, EOS_TOKEN_ID];
             let mut cached_len = 0usize;
@@ -3787,17 +4395,13 @@ impl Tp2Engine {
             let hint_cp = prefix_hint.filter(|&h| h >= 64 && h < tokens.len()).unwrap_or(0);
             let hit = self.prefix_cache.as_mut().and_then(|pc| pc.lookup_longest(tokens));
             if let Some(entry) = hit {
-                // Restore hybrid state & DFlash2 KV FIRST before any alloc_block() could evict LRU entries!
+                // Restore hybrid state & DFlash2 KV asynchronously on r0/r1 streams (ZERO intermediate syncs!).
                 self.restore_slot_state(entry.state_pool_idx, slot)?;
                 let want_df = capture_aux && slot < 2 && self.r0.dflash.is_some() && self.r1.dflash.is_some();
                 if want_df && entry.has_dflash_kv {
                     self.restore_dflash_kv_slot(slot, entry.state_pool_idx)?;
                     dflash_ready = true;
                 }
-                self.r0.ctx.bind()?;
-                self.r0.stream.sync()?;
-                self.r1.ctx.bind()?;
-                self.r1.stream.sync()?;
 
                 let n_full = entry.full_blocks.len();
                 for (i, &b) in entry.full_blocks.iter().enumerate() {
@@ -3817,16 +4421,13 @@ impl Tp2Engine {
                 prev_ctx = entry.ngram_ctx;
                 cached_len = entry.prefix_len;
             } else {
+                // 1-launch GPU zero + async DFlash KV zero (pipelined directly into prefill stream!).
                 self.reset_slot(slot)?;
                 if capture_aux && slot < 2 && self.r0.dflash.is_some() && self.r1.dflash.is_some() {
                     if let Some(df) = &self.r0.dflash { self.r0.ctx.bind()?; df.scratch.reset_slot(slot, &self.r0.stream)?; }
                     if let Some(df) = &self.r1.dflash { self.r1.ctx.bind()?; df.scratch.reset_slot(slot, &self.r1.stream)?; }
                     dflash_ready = true;
                 }
-                self.r0.ctx.bind()?;
-                self.r0.stream.sync()?;
-                self.r1.ctx.bind()?;
-                self.r1.stream.sync()?;
             }
 
             // Allocate missing KV blocks up to tokens.len()
@@ -3852,6 +4453,7 @@ impl Tp2Engine {
 
             let mut cur = start_pos;
             let mut last_tok = 0i32;
+            let mut final_pending_df: Option<PendingDFlashPush> = None;
             while cur < tokens.len() {
                 let next_boundary = ((cur / QSA_BLOCK_SIZE) + 1) * QSA_BLOCK_SIZE;
                 let mut seg_end = next_boundary.min(tokens.len());
@@ -3864,7 +4466,8 @@ impl Tp2Engine {
                     }
                 }
                 let is_final = seg_end == tokens.len();
-                let (tok, next_ctx) = self.prefill_tokens_slot_cancel(
+                let defer_seg = is_final && defer_last_dflash && !is_prefix_only;
+                let (tok, next_ctx, seg_pending) = self.prefill_tokens_slot_cancel_ex(
                     slot,
                     &tokens[cur..seg_end],
                     cur as i32,
@@ -3873,10 +4476,14 @@ impl Tp2Engine {
                     is_final && compute_last_argmax,
                     is_final && compute_last_logits_f16,
                     do_aux,
+                    defer_seg,
                     &is_cancelled,
                 )?;
                 last_tok = tok;
                 prev_ctx = next_ctx;
+                if is_final {
+                    final_pending_df = seg_pending;
+                }
                 cur = seg_end;
 
                 let should_cache = self.prefix_cache.is_some()
@@ -3904,11 +4511,13 @@ impl Tp2Engine {
                     }
                 }
             }
-            Ok((last_tok, cached_len, prev_ctx, dflash_ready))
+            Ok((last_tok, cached_len, prev_ctx, dflash_ready, final_pending_df))
         })();
 
         match run_res {
-            Ok((last_tok, cached_len, prev_ctx, dflash_ready)) => Ok((last_tok, bt, cached_len, prev_ctx, dflash_ready)),
+            Ok((last_tok, cached_len, prev_ctx, dflash_ready, pending_df)) => {
+                Ok((last_tok, bt, cached_len, prev_ctx, dflash_ready, pending_df))
+            }
             Err(e) => {
                 self.release_blocks(&bt);
                 Err(e)
