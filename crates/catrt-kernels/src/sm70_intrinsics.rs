@@ -134,6 +134,18 @@ pub unsafe fn ldg_u2(ptr: *const u32) -> [u32; 2] {
 }
 
 #[inline(always)]
+pub unsafe fn ldcs_u2(ptr: *const u32) -> [u32; 2] {
+    let (a, b): (u32, u32);
+    asm!(
+        "ld.global.cs.v2.u32 {{{a}, {b}}}, [{p}];",
+        a = out(reg32) a, b = out(reg32) b,
+        p = in(reg64) ptr,
+        options(readonly, nostack)
+    );
+    [a, b]
+}
+
+#[inline(always)]
 pub unsafe fn stg_u2(ptr: *mut u32, v: [u32; 2]) {
     asm!(
         "st.global.v2.u32 [{p}], {{{a}, {b}}};",
@@ -712,6 +724,26 @@ pub unsafe fn vote_any_sync(pred: bool) -> bool {
         options(nostack)
     );
     out != 0
+}
+
+#[inline(always)]
+pub unsafe fn ballot_sync(pred: bool) -> u32 {
+    let p: u32 = if pred { 1 } else { 0 };
+    let out: u32;
+    asm!(
+        "{{ .reg .pred %p0; setp.ne.u32 %p0, {p}, 0; vote.sync.ballot.b32 {out}, %p0, 0xffffffff; }}",
+        p = in(reg32) p,
+        out = out(reg32) out,
+        options(nostack)
+    );
+    out
+}
+
+#[inline(always)]
+pub unsafe fn atomic_add_smem_u32(off: u32, v: u32) -> u32 {
+    let old: u32;
+    asm!("atom.shared.add.u32 {}, [{}], {};", out(reg32) old, in(reg32) off, in(reg32) v, options(nostack));
+    old
 }
 
 #[inline(always)]

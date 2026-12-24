@@ -551,6 +551,431 @@ pub unsafe extern "ptx-kernel" fn dflash_sliding_attn_m8_f16(
     ]);
 }
 
+/// Wave 6 Split-KV HMMA.884 Sliding-Window GQA Attention for DFlash2 (`Hq_local=8, Hkv_local=1, D=128, window=2048`)!
+/// Tiles `[M*8, 128]` queries in `BM=16` x `BN=32` Tensor Core blocks across `num_splits` CTAs (`64..72` CTAs -> fills all 80 SMs!),
+/// giving 16x KV reuse + HMMA.884 Tensor Cores (~9-10x faster than scalar at `pos >= 2048`, saving >1 ms/round!).
+/// 100% CUDA-graph safe (reads `q_pos0` on GPU; `active_splits == 1` writes directly to `out` with zero HBM scratch traffic).
+/// Grid: (num_splits, ceil(M*8 / 16), 1), Block: (128, 1, 1), smem: 16576 bytes (`carve100`).
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn dflash_sliding_attn_splitkv_hmma_f16(
+    q_in: *const u16,         // [M, 8, 128] f16 (flat [M*8, 128])
+    q_k: *const u16,          // [M, 128] f16
+    q_v: *const u16,          // [M, 128] f16
+    ctx_kv_layer: *const u16, // [2, window_size, 128] f16
+    partial_o: *mut f32,      // [M*8, num_splits, 128] f32
+    partial_ml: *mut f32,     // [M*8, num_splits, 2] f32
+    out: *mut u16,            // [M, 8, 128] f16 (direct write when active_splits == 1)
+    q_pos0_ptr: *const i32,
+    m: i32,
+    window_size: i32,         // 2048
+    is_causal: i32,
+    num_splits: i32,
+    out_inv_scale: f32,       // 1.0 / 256.0
+) {
+    let split_id = ctaid_x() as i32;
+    let row0_tile = (ctaid_y() * 16) as i32;
+    let num_rows = m * 8;
+    if row0_tile >= num_rows || split_id >= num_splits || m <= 0 || window_size <= 0 || num_splits <= 0 {
+        return;
+    }
+
+    let q_pos0 = *q_pos0_ptr;
+    let mut p_min = q_pos0 - (window_size - 1);
+    if p_min < 0 { p_min = 0; }
+    let ctx_count = if q_pos0 > p_min { q_pos0 - p_min } else { 0 };
+    let total_keys = ctx_count + m;
+
+    let mut raw_per: u32;
+    core::arch::asm!(
+        "div.u32 {0}, {1}, {2};",
+        out(reg32) raw_per,
+        in(reg32) (total_keys + num_splits - 1) as u32,
+        in(reg32) num_splits as u32,
+        options(pure, nomem, nostack),
+    );
+    let k_per = (((raw_per as i32) + 31) & !31).max(32);
+    let mut act_u: u32;
+    core::arch::asm!(
+        "div.u32 {0}, {1}, {2};",
+        out(reg32) act_u,
+        in(reg32) (total_keys + k_per - 1) as u32,
+        in(reg32) k_per as u32,
+        options(pure, nomem, nostack),
+    );
+    let active_splits = (act_u as i32).min(num_splits);
+    if split_id >= active_splits {
+        return;
+    }
+    let k_beg = split_id * k_per;
+    let k_end = if k_beg + k_per < total_keys { k_beg + k_per } else { total_keys };
+
+    let tid = tid_x();
+    let hw = tid >> 5;   // 0..3
+    let lane = tid & 31; // 0..31
+    let q_scale = 0.08838834764831845f32; // 1 / sqrt(128)
+    let win_u = window_size as usize;
+    let win_mask = win_u - 1;
+    let v_ring_base = ctx_kv_layer.add(win_u * 128);
+
+    const D_STRIDE_B: u32 = 272; // 136 f16 (128 + 8 pad)
+    const P_STRIDE_B: u32 = 80;  // 40 f16 (32 + 8 pad)
+
+    // SMEM layout (16,576 B -> 5 CTAs/SM in 96 KiB carve100!):
+    //   s_q[16][136]  f16 =  4352 B @ 0
+    //   s_kv[32][136] f16 =  8704 B @ 4352
+    //   s_s[16][32]   f32 =  2048 B @ 13056
+    //   s_p[16][40]   f16 =  1280 B @ 15104
+    //   s_m[16]       f32 =    64 B @ 16384
+    //   s_l[16]       f32 =    64 B @ 16448
+    //   s_alpha[16]   f32 =    64 B @ 16512
+    let sb = smem_base_u32();
+    let s_q = sb;
+    let s_kv = sb + 4352;
+    let s_s = sb + 13056;
+    let s_p = sb + 15104;
+    let s_m = sb + 16384;
+    let s_l = sb + 16448;
+    let s_alpha = sb + 16512;
+
+    if tid < 16 {
+        sts_f32(s_m + tid * 4, -1.0e30);
+        sts_f32(s_l + tid * 4, 0.0);
+        sts_f32(s_alpha + tid * 4, 1.0);
+    }
+
+    // Load Q [16, 128] f16 = 256 u4s (128 threads x 2)
+    let mut iq = 0u32;
+    while iq < 2 {
+        let idx = tid + iq * 128;
+        let r = idx >> 4;
+        let c8 = idx & 15;
+        let gr = row0_tile + (r as i32);
+        let qv = if gr < num_rows {
+            ldg_u4(q_in.add((gr as usize) * 128 + ((c8 * 8) as usize)) as *const u32)
+        } else {
+            [0u32; 4]
+        };
+        sts_u4(s_q + r * D_STRIDE_B + c8 * 16, qv);
+        iq += 1;
+    }
+    bar_sync();
+
+    let qp_m = ((lane >> 2) & 1) * 8;
+    let qp_n = ((lane >> 3) & 1) * 8;
+    let group = lane >> 4;
+    let t = lane & 3;
+    let a_frag_row = qp_m + group * 4 + t;
+    let b_frag_row = qp_n + group * 4 + t;
+    let r_off = group * 4 + (t & 1);
+    let c_off = t & 2;
+
+    let mut o0 = [0.0f32; 8];
+    let mut o1 = [0.0f32; 8];
+
+    let mut kb = k_beg;
+    while kb < k_end {
+        // Load K [32, 128] f16 = 512 u4s (128 threads x 4)
+        let mut ik = 0u32;
+        while ik < 4 {
+            let idx = tid + ik * 128;
+            let kr = idx >> 4;
+            let kc8 = idx & 15;
+            let k_idx = kb + (kr as i32);
+            let kv = if k_idx < k_end {
+                if k_idx < ctx_count {
+                    let slot = ((p_min + k_idx) as usize) & win_mask;
+                    ldg_u4(ctx_kv_layer.add(slot * 128 + ((kc8 * 8) as usize)) as *const u32)
+                } else {
+                    let kj = (k_idx - ctx_count) as usize;
+                    ldg_u4(q_k.add(kj * 128 + ((kc8 * 8) as usize)) as *const u32)
+                }
+            } else {
+                [0u32; 4]
+            };
+            sts_u4(s_kv + kr * D_STRIDE_B + kc8 * 16, kv);
+            ik += 1;
+        }
+        bar_sync();
+
+        // Q@K^T: all 4 warps active (hw & 1 -> N half 0/16, hw >> 1 -> K half 0..128B / 128..256B)
+        {
+            let n0 = (hw & 1) * 16;
+            let k_half_b = (hw >> 1) * 128;
+            let a_rb = s_q + a_frag_row * D_STRIDE_B + k_half_b;
+            let b_rb = s_kv + (n0 + b_frag_row) * D_STRIDE_B + k_half_b;
+            let mut s_acc = [0.0f32; 8];
+            let mut kk_b = 0u32;
+            while kk_b < 128 {
+                let av = lds_u4(a_rb + kk_b);
+                let bv = lds_u4(b_rb + kk_b);
+                s_acc = mma_m8n8k4_row_col_f32(av[0], av[1], bv[0], bv[1], s_acc);
+                s_acc = mma_m8n8k4_row_col_f32(av[2], av[3], bv[2], bv[3], s_acc);
+                kk_b += 16;
+            }
+            let r0 = qp_m + r_off; let r1 = r0 + 2;
+            let c0 = n0 + qp_n + c_off;
+            if hw < 2 {
+                sts_f32(s_s + (r0 * 32 + c0) * 4, s_acc[0]);
+                sts_f32(s_s + (r0 * 32 + c0 + 1) * 4, s_acc[1]);
+                sts_f32(s_s + (r0 * 32 + c0 + 4) * 4, s_acc[4]);
+                sts_f32(s_s + (r0 * 32 + c0 + 5) * 4, s_acc[5]);
+                sts_f32(s_s + (r1 * 32 + c0) * 4, s_acc[2]);
+                sts_f32(s_s + (r1 * 32 + c0 + 1) * 4, s_acc[3]);
+                sts_f32(s_s + (r1 * 32 + c0 + 4) * 4, s_acc[6]);
+                sts_f32(s_s + (r1 * 32 + c0 + 5) * 4, s_acc[7]);
+            }
+            bar_sync();
+            if hw >= 2 {
+                macro_rules! add_scale {
+                    ($off:expr, $val:expr) => {{
+                        let addr = s_s + ($off) * 4;
+                        sts_f32(addr, (lds_f32(addr) + $val) * q_scale);
+                    }};
+                }
+                add_scale!(r0 * 32 + c0, s_acc[0]);
+                add_scale!(r0 * 32 + c0 + 1, s_acc[1]);
+                add_scale!(r0 * 32 + c0 + 4, s_acc[4]);
+                add_scale!(r0 * 32 + c0 + 5, s_acc[5]);
+                add_scale!(r1 * 32 + c0, s_acc[2]);
+                add_scale!(r1 * 32 + c0 + 1, s_acc[3]);
+                add_scale!(r1 * 32 + c0 + 4, s_acc[6]);
+                add_scale!(r1 * 32 + c0 + 5, s_acc[7]);
+            }
+        }
+        bar_sync();
+
+        // Online sliding-window + causal softmax (4 warps x 4 rows)
+        {
+            let k_idx = kb + (lane as i32);
+            let kp = p_min + k_idx;
+            let in_range = k_idx < k_end;
+            let is_ctx = k_idx < ctx_count;
+            let kj = k_idx - ctx_count;
+            let mut rr = 0u32;
+            while rr < 4 {
+                let row = hw * 4 + rr;
+                let gr = row0_tile + (row as i32);
+                let qi = gr >> 3;
+                let p_start_q = q_pos0 + qi - (window_size - 1);
+                let valid = gr < num_rows
+                    && in_range
+                    && kp >= p_start_q
+                    && (is_ctx || is_causal == 0 || kj <= qi);
+                let sc = if valid { lds_f32(s_s + (row * 32 + lane) * 4) } else { -1.0e30 };
+                let row_max = warp_reduce_max(sc);
+                let old_m = lds_f32(s_m + row * 4);
+                let new_m = fmax_f32(old_m, row_max);
+                let alpha = fast_exp(old_m - new_m);
+                let pr = if valid { fast_exp(sc - new_m) } else { 0.0 };
+                let l_sum = warp_reduce_sum(pr);
+                let pr_peer = shfl_bfly_f32(pr, 1);
+                if (lane & 1) == 0 {
+                    sts_u32(s_p + row * P_STRIDE_B + lane * 2, cvt_f32x2_to_f16x2(pr, pr_peer));
+                }
+                if lane == 0 {
+                    sts_f32(s_m + row * 4, new_m);
+                    sts_f32(s_l + row * 4, lds_f32(s_l + row * 4) * alpha + l_sum);
+                    sts_f32(s_alpha + row * 4, alpha);
+                }
+                rr += 1;
+            }
+        }
+
+        // Load V [32, 128] f16 into s_kv (no barrier needed before V load; single bar_sync syncs both s_p/s_alpha and s_kv!)
+        let mut iv = 0u32;
+        while iv < 4 {
+            let idx = tid + iv * 128;
+            let kr = idx >> 4;
+            let kc8 = idx & 15;
+            let k_idx = kb + (kr as i32);
+            let vv = if k_idx < k_end {
+                if k_idx < ctx_count {
+                    let slot = ((p_min + k_idx) as usize) & win_mask;
+                    ldg_u4(v_ring_base.add(slot * 128 + ((kc8 * 8) as usize)) as *const u32)
+                } else {
+                    let kj = (k_idx - ctx_count) as usize;
+                    ldg_u4(q_v.add(kj * 128 + ((kc8 * 8) as usize)) as *const u32)
+                }
+            } else {
+                [0u32; 4]
+            };
+            sts_u4(s_kv + kr * D_STRIDE_B + kc8 * 16, vv);
+            iv += 1;
+        }
+        bar_sync();
+
+        {
+            let r0 = qp_m + r_off; let r1 = r0 + 2;
+            let a0 = lds_f32(s_alpha + r0 * 4);
+            let a1 = lds_f32(s_alpha + r1 * 4);
+            o0[0] *= a0; o0[1] *= a0; o0[4] *= a0; o0[5] *= a0;
+            o0[2] *= a1; o0[3] *= a1; o0[6] *= a1; o0[7] *= a1;
+            o1[0] *= a0; o1[1] *= a0; o1[4] *= a0; o1[5] *= a0;
+            o1[2] *= a1; o1[3] *= a1; o1[6] *= a1; o1[7] *= a1;
+        }
+
+        // P@V: 4 warps x 32 cols = 128 dims (2 accumulators o0, o1)
+        {
+            let d0_b = (hw * 32 + qp_n + group * 4) * 2;
+            let a_rb = s_p + a_frag_row * P_STRIDE_B;
+            let mut kk = 0u32;
+            while kk < 32 {
+                let ap = lds_u4(a_rb + kk * 2);
+                let row0 = s_kv + (kk + t) * D_STRIDE_B + d0_b;
+                let b00 = lds_u2(row0);
+                let b01 = lds_u2(row0 + 32);
+                o0 = mma_m8n8k4_row_row_f32(ap[0], ap[1], b00[0], b00[1], o0);
+                o1 = mma_m8n8k4_row_row_f32(ap[0], ap[1], b01[0], b01[1], o1);
+                let row1 = row0 + 4 * D_STRIDE_B;
+                let b10 = lds_u2(row1);
+                let b11 = lds_u2(row1 + 32);
+                o0 = mma_m8n8k4_row_row_f32(ap[2], ap[3], b10[0], b10[1], o0);
+                o1 = mma_m8n8k4_row_row_f32(ap[2], ap[3], b11[0], b11[1], o1);
+                kk += 8;
+            }
+        }
+        kb += 32;
+        if kb < k_end {
+            bar_sync();
+        }
+    }
+
+    let r0 = qp_m + r_off;
+    let r1 = r0 + 2;
+    let gr0 = row0_tile + (r0 as i32);
+    let gr1 = row0_tile + (r1 as i32);
+    let d_base = (hw * 32 + qp_n + c_off) as usize;
+
+    if active_splits == 1 {
+        let l0 = lds_f32(s_l + r0 * 4);
+        let l1 = lds_f32(s_l + r1 * 4);
+        let inv0 = if l0 > 0.0 { out_inv_scale / l0 } else { 0.0 };
+        let inv1 = if l1 > 0.0 { out_inv_scale / l1 } else { 0.0 };
+        let st_direct = |o: [f32; 8], dc: usize| {
+            if gr0 < num_rows {
+                let op = out.add((gr0 as usize) * 128 + dc);
+                *(op as *mut u32) = cvt_f32x2_to_f16x2(o[0] * inv0, o[1] * inv0);
+                *(op.add(4) as *mut u32) = cvt_f32x2_to_f16x2(o[4] * inv0, o[5] * inv0);
+            }
+            if gr1 < num_rows {
+                let op = out.add((gr1 as usize) * 128 + dc);
+                *(op as *mut u32) = cvt_f32x2_to_f16x2(o[2] * inv1, o[3] * inv1);
+                *(op.add(4) as *mut u32) = cvt_f32x2_to_f16x2(o[6] * inv1, o[7] * inv1);
+            }
+        };
+        st_direct(o0, d_base);
+        st_direct(o1, d_base + 16);
+    } else {
+        let ns_u = num_splits as usize;
+        let sp_u = split_id as usize;
+        if tid < 16 {
+            let gr = row0_tile + (tid as i32);
+            if gr < num_rows {
+                let ml_off = ((gr as usize) * ns_u + sp_u) * 2;
+                *partial_ml.add(ml_off) = lds_f32(s_m + tid * 4);
+                *partial_ml.add(ml_off + 1) = lds_f32(s_l + tid * 4);
+            }
+        }
+        let st_part = |o: [f32; 8], dc: usize| {
+            if gr0 < num_rows {
+                let base = ((gr0 as usize) * ns_u + sp_u) * 128 + dc;
+                stg_u2(partial_o.add(base) as *mut u32, [o[0].to_bits(), o[1].to_bits()]);
+                stg_u2(partial_o.add(base + 4) as *mut u32, [o[4].to_bits(), o[5].to_bits()]);
+            }
+            if gr1 < num_rows {
+                let base = ((gr1 as usize) * ns_u + sp_u) * 128 + dc;
+                stg_u2(partial_o.add(base) as *mut u32, [o[2].to_bits(), o[3].to_bits()]);
+                stg_u2(partial_o.add(base + 4) as *mut u32, [o[6].to_bits(), o[7].to_bits()]);
+            }
+        };
+        st_part(o0, d_base);
+        st_part(o1, d_base + 16);
+    }
+}
+
+/// Wave 6 DFlash2 Split-KV Stage 2: Exact FP32 LogSumExp merge (`0 SMEM, 0 barriers, instant exit when active_splits <= 1`)!
+/// Grid: (M, 8, 1), Block: (128, 1, 1), smem: 0 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn dflash_sliding_attn_reduce_f16(
+    partial_o: *const f32,  // [M*8, num_splits, 128] f32
+    partial_ml: *const f32, // [M*8, num_splits, 2] f32
+    out: *mut u16,          // [M, 8, 128] f16
+    q_pos0_ptr: *const i32,
+    m: i32,
+    window_size: i32,
+    num_splits: i32,
+    out_inv_scale: f32,
+) {
+    let qi = ctaid_x() as i32;
+    let h = ctaid_y() as i32;
+    if qi >= m || h >= 8 || num_splits <= 0 || window_size <= 0 {
+        return;
+    }
+    let q_pos0 = *q_pos0_ptr;
+    let mut p_min = q_pos0 - (window_size - 1);
+    if p_min < 0 { p_min = 0; }
+    let ctx_count = if q_pos0 > p_min { q_pos0 - p_min } else { 0 };
+    let total_keys = ctx_count + m;
+
+    let mut raw_per: u32;
+    core::arch::asm!(
+        "div.u32 {0}, {1}, {2};",
+        out(reg32) raw_per,
+        in(reg32) (total_keys + num_splits - 1) as u32,
+        in(reg32) num_splits as u32,
+        options(pure, nomem, nostack),
+    );
+    let k_per = (((raw_per as i32) + 31) & !31).max(32);
+    let mut act_u: u32;
+    core::arch::asm!(
+        "div.u32 {0}, {1}, {2};",
+        out(reg32) act_u,
+        in(reg32) (total_keys + k_per - 1) as u32,
+        in(reg32) k_per as u32,
+        options(pure, nomem, nostack),
+    );
+    let active_splits = (act_u as i32).min(num_splits);
+    if active_splits <= 1 {
+        return; // Stage 1 wrote directly to `out`!
+    }
+
+    let d = tid_x() as usize; // 0..127
+    let row = (qi as usize) * 8 + (h as usize);
+    let ns = num_splits as usize;
+    let act = active_splits as usize;
+
+    let mut m_tot = -1.0e30f32;
+    let mut s = 0usize;
+    while s < act {
+        let ml_off = (row * ns + s) * 2;
+        let ls = *partial_ml.add(ml_off + 1);
+        if ls > 0.0f32 {
+            let ms = *partial_ml.add(ml_off);
+            if ms > m_tot { m_tot = ms; }
+        }
+        s += 1;
+    }
+
+    let mut l_tot = 0.0f32;
+    let mut o_tot = 0.0f32;
+    let mut s = 0usize;
+    while s < act {
+        let ml_off = (row * ns + s) * 2;
+        let ls = *partial_ml.add(ml_off + 1);
+        if ls > 0.0f32 {
+            let ms = *partial_ml.add(ml_off);
+            let w = fast_exp(ms - m_tot);
+            l_tot += ls * w;
+            let o_val = *partial_o.add((row * ns + s) * 128 + d);
+            o_tot = fma_rn_f32(o_val, w, o_tot);
+        }
+        s += 1;
+    }
+
+    let inv = if l_tot > 0.0f32 { out_inv_scale / l_tot } else { 0.0f32 };
+    *out.add(row * 128 + d) = cvt_f32_to_f16(o_tot * inv);
+}
+
 /// DFlash2 Range-Preserving Scaled SwiGLU for SM70 (`i_local = 3072`).
 /// Unrolled 12 scalar registers (`v0..v11`) -> 0 bytes local-memory stack frame!
 /// Grid: (M, 1, 1), Block: (256, 1, 1), smem: 32 bytes.
@@ -1023,6 +1448,27 @@ pub unsafe extern "ptx-kernel" fn dflash_selector_greedy_walk_i32(
         }
         prev = best_c;
         step += 1;
+    }
+}
+
+/// Zero-Sync DFlash2 Draft -> Target Verify Token Glue Kernel!
+/// Copies `[anchor_id, draft_ids[0..k_steps]]` into `verify_toks_out[dst_offset..]` directly on GPU
+/// so Draft -> Verify runs on the same stream with ZERO CPU round-trip / sync / HtoD upload!
+/// Grid: (1, 1, 1), Block: (32, 1, 1).
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn dflash_draft_to_verify_toks_i32(
+    anchor_id: *const i32,
+    draft_ids: *const i32,
+    verify_toks_out: *mut i32,
+    dst_offset: i32,
+    k_steps: i32,
+) {
+    let tid = tid_x() as i32;
+    let base = dst_offset as usize;
+    if tid == 0 {
+        *verify_toks_out.add(base) = *anchor_id;
+    } else if tid <= k_steps {
+        *verify_toks_out.add(base + (tid as usize)) = *draft_ids.add((tid - 1) as usize);
     }
 }
 

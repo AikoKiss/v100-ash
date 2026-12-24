@@ -32,25 +32,21 @@ fn filter_delta_for_temp(temp: f32) -> f32 {
     (12.0 * temp).clamp(0.5, 24.0)
 }
 
-fn upload_batch2_dynamic(
+fn upload_batch2_dynamic_no_toks(
     r: &RankState,
-    t0: &[i32; 4],
     pos0: i32,
     ctx0: [i32; 2],
     bt0: &[i32; 32],
-    t1: &[i32; 4],
     pos1: i32,
     ctx1: [i32; 2],
     bt1: &[i32; 32],
 ) -> Result<(), String> {
-    let mut tok = [0i32; 8];
     let mut pos = [0i32; 8];
     let mut slots = [0i64; 8];
     let mut cslots = [0i64; 8];
     let mut ng = [0i32; 8];
     let ctx = [ctx0[0], ctx0[1], ctx1[0], ctx1[1]];
     for i in 0..4 {
-        tok[i] = t0[i];
         let p = pos0 + (i as i32);
         pos[i] = p;
         let bi = (p as usize) / QSA_BLOCK_SIZE;
@@ -64,7 +60,6 @@ fn upload_batch2_dynamic(
         ng[i] = (p + 1) >> 2;
     }
     for i in 0..4 {
-        tok[4 + i] = t1[i];
         let p = pos1 + (i as i32);
         pos[4 + i] = p;
         let bi = (p as usize) / QSA_BLOCK_SIZE;
@@ -77,7 +72,6 @@ fn upload_batch2_dynamic(
         };
         ng[4 + i] = (p + 1) >> 2;
     }
-    r.scratch.tok_ids.copy_from_host_async(&tok, &r.stream)?;
     r.scratch.positions.copy_from_host_async(&pos, &r.stream)?;
     r.scratch.slot_map.copy_from_host_async(&slots, &r.stream)?;
     r.scratch.comp_slot_map.copy_from_host_async(&cslots, &r.stream)?;
@@ -178,7 +172,8 @@ impl SpecGraphs2 {
                     r.scratch.lm_row_inv_temp.copy_from_host_async(&inv_t, &r.stream)?;
                     r.scratch.lm_row_delta.copy_from_host_async(&del, &r.stream)?;
                 }
-                upload_batch2_dynamic(r, &dummy, 0, [crate::scheduler::ENDOFTEXT_TOKEN_ID; 2], &bt, &dummy, 0, [crate::scheduler::ENDOFTEXT_TOKEN_ID; 2], &bt)?;
+                r.scratch.tok_ids.copy_from_host_async(&[dummy[0]; 8], &r.stream)?;
+                upload_batch2_dynamic_no_toks(r, 0, [crate::scheduler::ENDOFTEXT_TOKEN_ID; 2], &bt, 0, [crate::scheduler::ENDOFTEXT_TOKEN_ID; 2], &bt)?;
                 r.stream.sync()?;
             }
             let r0 = &mut eng.r0;
@@ -287,19 +282,17 @@ pub fn run_dflash_batch2_session(
 
     #[derive(Clone, Copy)]
     enum Cmd2 {
-        Round {
-            b0: i32, p0: i32, ctx0: [i32; 2],
-            b1: i32, p1: i32, ctx1: [i32; 2],
-            drafts0: [i32; 3],
-            drafts1: [i32; 3],
-            phase: u8, // 0=drafts, 1=verify, 2=read_filter, 3=read_full, 4=commit
-            m0: usize, m1: usize,
+        StepRound {
+            commit: Option<(usize, usize)>, // (m0, m1)
         },
+        ReadFull,
+        CommitOnly { p0: i32, p1: i32, m0: usize, m1: usize },
         Stop,
     }
 
     let r0 = &mut eng.r0;
     let r1 = &mut eng.r1;
+    let hm_ref = eng.host_meta.as_ref().unwrap();
     let cmd = Mutex::new(Cmd2::Stop);
     let r1_err: Mutex<Option<String>> = Mutex::new(None);
     let r1_filt: Mutex<([f32; 8], [u32; 8], Vec<Vec<(i32, f32)>>)> = Mutex::new(([0.0; 8], [0; 8], Vec::new()));
@@ -329,79 +322,63 @@ pub fn run_dflash_batch2_session(
                 let c = *cmd_ref.lock().unwrap();
                 match c {
                     Cmd2::Stop => break,
-                    Cmd2::Round { b0, p0, b1, p1, phase: 0, .. } => {
+                    Cmd2::StepRound { commit } => {
                         let er = (|| -> Result<(), String> {
-                            let qt0 = [b0, DF_MASK_TOKEN_ID, DF_MASK_TOKEN_ID, DF_MASK_TOKEN_ID];
-                            df1.scratch.q_tok_ids.copy_from_host_async(&qt0, &r1.stream)?;
-                            df1.scratch.anchor_id.copy_from_host_async(&[b0], &r1.stream)?;
-                            df1.scratch.q_pos0_dev.copy_from_host_async(&[p0], &r1.stream)?;
+                            let sm = hm_ref.small_i32.as_slice();
+                            if let Some((m0, m1)) = commit {
+                                let n0 = m0 + 1;
+                                let n1 = m1 + 1;
+                                r1.commit_spec_state_batch2(0, m0, 1, m1, m_ver)?;
+                                df1.scratch.ctx_pos.copy_from_host_async(&sm[296..304], &r1.stream)?;
+                                catrt_model::dflash::enqueue_push_context_kv(&r1.kernels, &r1.stream, df1, df1.scratch.kv_cache_5l.ptr, 0, 0, n0 as i32)?;
+                                catrt_model::dflash::enqueue_push_context_kv(&r1.kernels, &r1.stream, df1, df1.scratch.kv_cache_5l_b2.ptr, 4, 4, n1 as i32)?;
+                            }
+                            r1.scratch.positions.copy_from_host_async(&hm_ref.positions.as_slice()[..8], &r1.stream)?;
+                            r1.scratch.slot_map.copy_from_host_async(&hm_ref.slot_map.as_slice()[..8], &r1.stream)?;
+                            r1.scratch.comp_slot_map.copy_from_host_async(&hm_ref.comp_slot_map.as_slice()[..8], &r1.stream)?;
+                            r1.scratch.ngram_ctx.copy_from_host_async(&sm[20..24], &r1.stream)?;
+                            r1.scratch.qsa_num_groups.copy_from_host_async(&hm_ref.qsa_ng.as_slice()[..8], &r1.stream)?;
+                            df1.scratch.q_tok_ids.copy_from_host_async(&sm[304..308], &r1.stream)?;
+                            df1.scratch.anchor_id.copy_from_host_async(&sm[304..305], &r1.stream)?;
+                            df1.scratch.q_pos0_dev.copy_from_host_async(&sm[316..317], &r1.stream)?;
                             d1_s0.launch(&r1.stream)?;
-                            let qt1 = [b1, DF_MASK_TOKEN_ID, DF_MASK_TOKEN_ID, DF_MASK_TOKEN_ID];
-                            df1.scratch.q_tok_ids.copy_from_host_async(&qt1, &r1.stream)?;
-                            df1.scratch.anchor_id.copy_from_host_async(&[b1], &r1.stream)?;
-                            df1.scratch.q_pos0_dev.copy_from_host_async(&[p1], &r1.stream)?;
+                            {
+                                let mut aid = df1.scratch.anchor_id.ptr; let mut did = df1.scratch.draft_ids.ptr;
+                                let mut vto = r1.scratch.tok_ids.ptr; let mut doff = 0i32; let mut ks = k_steps as i32;
+                                let mut p = [&mut aid as *mut _ as *mut c_void, &mut did as *mut _ as *mut c_void, &mut vto as *mut _ as *mut c_void, &mut doff as *mut _ as *mut c_void, &mut ks as *mut _ as *mut c_void];
+                                unsafe { r1.kernels.dflash_draft_to_verify_toks_i32.launch((1, 1, 1), (32, 1, 1), 0, &r1.stream, &mut p)?; }
+                            }
+                            df1.scratch.q_tok_ids.copy_from_host_async(&sm[312..316], &r1.stream)?;
+                            df1.scratch.anchor_id.copy_from_host_async(&sm[312..313], &r1.stream)?;
+                            df1.scratch.q_pos0_dev.copy_from_host_async(&sm[317..318], &r1.stream)?;
                             d1_s1.launch(&r1.stream)?;
-                            r1.stream.sync()
-                        })();
-                        if let Err(e) = er { *err_ref.lock().unwrap() = Some(e); }
-                        bd_ref.wait();
-                    }
-                    Cmd2::Round { b0, p0, ctx0, b1, p1, ctx1, drafts0, drafts1, phase: 1, .. } => {
-                        let er = (|| -> Result<(), String> {
-                            let t0 = [b0, drafts0[0], drafts0[1], drafts0[2]];
-                            let t1 = [b1, drafts1[0], drafts1[1], drafts1[2]];
-                            upload_batch2_dynamic(r1, &t0, p0, ctx0, &bt0, &t1, p1, ctx1, &bt1)?;
-                            if is_both_greedy { va1.launch(&r1.stream)?; r1.stream.sync() } else {
-                                let d = catrt_cuda::driver()?;
+                            {
+                                let mut aid = df1.scratch.anchor_id.ptr; let mut did = df1.scratch.draft_ids.ptr;
+                                let mut vto = r1.scratch.tok_ids.ptr; let mut doff = 4i32; let mut ks = k_steps as i32;
+                                let mut p = [&mut aid as *mut _ as *mut c_void, &mut did as *mut _ as *mut c_void, &mut vto as *mut _ as *mut c_void, &mut doff as *mut _ as *mut c_void, &mut ks as *mut _ as *mut c_void];
+                                unsafe { r1.kernels.dflash_draft_to_verify_toks_i32.launch((1, 1, 1), (32, 1, 1), 0, &r1.stream, &mut p)?; }
+                            }
+                            if is_both_greedy {
+                                va1.launch(&r1.stream)?;
+                                r1.scratch.peer_flag.zero_async(&r1.stream)?;
+                                r1.stream.sync()
+                            } else {
                                 vl1.launch(&r1.stream)?;
-                                unsafe {
-                                    catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r1.lm_se_host.host_ptr as *mut c_void, r1.scratch.lm_loc_sumexp.ptr, 8 * 4, r1.stream.raw), "b2v1 se")?;
-                                    catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r1.lm_cnt_host.host_ptr as *mut c_void, r1.scratch.lm_cand_counts.ptr, 8 * 4, r1.stream.raw), "b2v1 cnt")?;
-                                }
+                                r1.enqueue_spec_filter_dtoh(8, false)?;
+                                r1.scratch.peer_flag.zero_async(&r1.stream)?;
                                 r1.stream.sync()?;
+                                let (_gm1, se1, cnt1, rows1) = r1.finish_spec_filter_rows(8, false)?;
                                 let mut g = filt_ref.lock().unwrap();
-                                g.0.copy_from_slice(&r1.lm_se_host.as_slice()[..8]);
-                                g.1.copy_from_slice(&r1.lm_cnt_host.as_slice()[..8]);
+                                g.0 = se1;
+                                g.1 = cnt1;
+                                g.2 = rows1;
                                 Ok(())
                             }
                         })();
                         if let Err(e) = er { *err_ref.lock().unwrap() = Some(e); }
                         bd_ref.wait();
                     }
-                    Cmd2::Round { phase: 2, .. } => {
-                        let er = (|| -> Result<(), String> {
-                            let d = catrt_cuda::driver()?;
-                            let cnt1 = filt_ref.lock().unwrap().1;
-                            for row in 0..8 {
-                                let cnt = cnt1[row] as usize;
-                                if cnt > 0 && cnt <= LM_FILTER_MAX_CANDS {
-                                    let off = (row * LM_FILTER_MAX_CANDS * 4) as u64;
-                                    unsafe {
-                                        catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r1.lm_cids_host.host_ptr.add(row * LM_FILTER_MAX_CANDS) as *mut c_void, r1.scratch.lm_cand_ids.ptr + off, cnt * 4, r1.stream.raw), "b2 cids1")?;
-                                        catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r1.lm_cvals_host.host_ptr.add(row * LM_FILTER_MAX_CANDS) as *mut c_void, r1.scratch.lm_cand_vals.ptr + off, cnt * 4, r1.stream.raw), "b2 cvals1")?;
-                                    }
-                                }
-                            }
-                            r1.stream.sync()?;
-                            let ci = r1.lm_cids_host.as_slice();
-                            let cv = r1.lm_cvals_host.as_slice();
-                            let mut rows = Vec::with_capacity(8);
-                            for row in 0..8 {
-                                let cnt = cnt1[row] as usize;
-                                if cnt > 0 && cnt <= LM_FILTER_MAX_CANDS {
-                                    let base = row * LM_FILTER_MAX_CANDS;
-                                    let mut v = Vec::with_capacity(cnt);
-                                    for j in 0..cnt { v.push((ci[base + j], cv[base + j])); }
-                                    rows.push(v);
-                                } else { rows.push(Vec::new()); }
-                            }
-                            filt_ref.lock().unwrap().2 = rows;
-                            Ok(())
-                        })();
-                        if let Err(e) = er { *err_ref.lock().unwrap() = Some(e); }
-                        bd_ref.wait();
-                    }
-                    Cmd2::Round { phase: 3, .. } => {
+                    Cmd2::ReadFull => {
                         let nb = 8 * VOCAB_LOCAL;
                         let er = r1.scratch.lm_logits_f16.copy_to_host(&mut r1.lm_logits_host.as_mut_slice()[..nb]);
                         if let Err(e) = er { *err_ref.lock().unwrap() = Some(e); }
@@ -412,7 +389,7 @@ pub fn run_dflash_batch2_session(
                         }
                         bd_ref.wait();
                     }
-                    Cmd2::Round { p0, p1, m0, m1, phase: 4, .. } => {
+                    Cmd2::CommitOnly { p0, p1, m0, m1 } => {
                         let er = (|| -> Result<(), String> {
                             let n0 = m0 + 1;
                             let n1 = m1 + 1;
@@ -429,14 +406,12 @@ pub fn run_dflash_batch2_session(
                         if let Err(e) = er { *err_ref.lock().unwrap() = Some(e); }
                         bd_ref.wait();
                     }
-                    _ => { bd_ref.wait(); }
                 }
             }
         });
 
         let main_r: Result<(), String> = (|| {
             r0.ctx.bind()?;
-            let df0 = r0.dflash.as_ref().unwrap();
             let d = catrt_cuda::driver()?;
             let mut d0_buf = [0i32; 3];
             let mut d1_buf = [0i32; 3];
@@ -444,6 +419,32 @@ pub fn run_dflash_batch2_session(
             let mut gm0 = [0.0f32; 8];
             let mut se0 = [0.0f32; 8];
             let mut cnt0 = [0u32; 8];
+            let mut pending_commit: Option<(i32, i32, usize, usize)> = None;
+
+            let flush_commit2 = |r0: &RankState, pc: &mut Option<(i32, i32, usize, usize)>| -> Result<(), String> {
+                if let Some((pp0, pp1, m0, m1)) = pc.take() {
+                    let df0 = r0.dflash.as_ref().unwrap();
+                    *cmd_ref.lock().unwrap() = Cmd2::CommitOnly { p0: pp0, p1: pp1, m0, m1 };
+                    bs_ref.wait();
+                    let r0_c_res = (|| -> Result<(), String> {
+                        let n0 = m0 + 1;
+                        let n1 = m1 + 1;
+                        let mut cpos = [0i32; 8];
+                        for j in 0..n0 { cpos[j] = pp0 + (j as i32); }
+                        for j in 0..n1 { cpos[4 + j] = pp1 + (j as i32); }
+                        r0.commit_spec_state_batch2(0, m0, 1, m1, m_ver)?;
+                        df0.scratch.ctx_pos.copy_from_host_async(&cpos, &r0.stream)?;
+                        catrt_model::dflash::enqueue_push_context_kv(&r0.kernels, &r0.stream, df0, df0.scratch.kv_cache_5l.ptr, 0, 0, n0 as i32)?;
+                        catrt_model::dflash::enqueue_push_context_kv(&r0.kernels, &r0.stream, df0, df0.scratch.kv_cache_5l_b2.ptr, 4, 4, n1 as i32)?;
+                        r0.scratch.peer_flag.zero_async(&r0.stream)?;
+                        r0.stream.sync()
+                    })();
+                    bd_ref.wait();
+                    r0_c_res?;
+                    if let Some(e) = err_ref.lock().unwrap().take() { return Err(e); }
+                }
+                Ok(())
+            };
 
             loop {
                 while let Ok(nr) = rx.try_recv() { pending.push_back(nr); }
@@ -453,47 +454,93 @@ pub fn run_dflash_batch2_session(
                     || (active[i0].pos as usize) + m_ver > bt_lim0
                     || (active[i1].pos as usize) + m_ver > bt_lim1
                 {
+                    flush_commit2(r0, &mut pending_commit)?;
                     break;
                 }
                 let b0 = active[i0].pending_tok; let p0 = active[i0].pos; let ctx0 = active[i0].prev_ctx;
                 let b1 = active[i1].pending_tok; let p1 = active[i1].pos; let ctx1 = active[i1].prev_ctx;
+                let commit_now = pending_commit.take();
 
-                // 1. Draft slot 0 then slot 1 (ZERO reset/sync between d_s0 -> d_s1 -> v2!)
-                *cmd_ref.lock().unwrap() = Cmd2::Round { b0, p0, ctx0, b1, p1, ctx1, drafts0: [0; 3], drafts1: [0; 3], phase: 0, m0: 0, m1: 0 };
+                // ZERO-BUBBLE SINGLE-SYNC ROUND: stage all round metadata into page-locked PinnedHostMeta BEFORE bs_ref.wait()!
+                unsafe {
+                    let sm = std::slice::from_raw_parts_mut(hm_ref.small_i32.host_ptr, hm_ref.small_i32.len);
+                    let h_pos = std::slice::from_raw_parts_mut(hm_ref.positions.host_ptr, 8);
+                    let h_sl = std::slice::from_raw_parts_mut(hm_ref.slot_map.host_ptr, 8);
+                    let h_csl = std::slice::from_raw_parts_mut(hm_ref.comp_slot_map.host_ptr, 8);
+                    let h_ng = std::slice::from_raw_parts_mut(hm_ref.qsa_ng.host_ptr, 8);
+                    if let Some((pp0, pp1, m0, m1)) = commit_now {
+                        for j in 0..8 { sm[296 + j] = 0; }
+                        for j in 0..(m0 + 1) { sm[296 + j] = pp0 + (j as i32); }
+                        for j in 0..(m1 + 1) { sm[300 + j] = pp1 + (j as i32); }
+                    }
+                    sm[20] = ctx0[0]; sm[21] = ctx0[1]; sm[22] = ctx1[0]; sm[23] = ctx1[1];
+                    sm[304] = b0; sm[305] = DF_MASK_TOKEN_ID; sm[306] = DF_MASK_TOKEN_ID; sm[307] = DF_MASK_TOKEN_ID;
+                    sm[312] = b1; sm[313] = DF_MASK_TOKEN_ID; sm[314] = DF_MASK_TOKEN_ID; sm[315] = DF_MASK_TOKEN_ID;
+                    sm[316] = p0; sm[317] = p1;
+                    for i in 0..4 {
+                        let p = p0 + (i as i32);
+                        h_pos[i] = p;
+                        let bi = (p as usize) / QSA_BLOCK_SIZE;
+                        let bo = (p as usize) % QSA_BLOCK_SIZE;
+                        h_sl[i] = (bt0[bi] as i64) * (QSA_BLOCK_SIZE as i64) + (bo as i64);
+                        h_csl[i] = if (p & 3) == 3 { (bt0[bi] as i64) * ((QSA_BLOCK_SIZE / 4) as i64) + ((bo >> 2) as i64) } else { -1 };
+                        h_ng[i] = (p + 1) >> 2;
+                    }
+                    for i in 0..4 {
+                        let p = p1 + (i as i32);
+                        h_pos[4 + i] = p;
+                        let bi = (p as usize) / QSA_BLOCK_SIZE;
+                        let bo = (p as usize) % QSA_BLOCK_SIZE;
+                        h_sl[4 + i] = (bt1[bi] as i64) * (QSA_BLOCK_SIZE as i64) + (bo as i64);
+                        h_csl[4 + i] = if (p & 3) == 3 { (bt1[bi] as i64) * ((QSA_BLOCK_SIZE / 4) as i64) + ((bo >> 2) as i64) } else { -1 };
+                        h_ng[4 + i] = (p + 1) >> 2;
+                    }
+                }
+                let mut rows0: Vec<Vec<(i32, f32)>> = Vec::new();
+                *cmd_ref.lock().unwrap() = Cmd2::StepRound { commit: commit_now.map(|(_, _, m0, m1)| (m0, m1)) };
                 bs_ref.wait();
-                let r0_d_res = (|| -> Result<(), String> {
-                    let qt0 = [b0, DF_MASK_TOKEN_ID, DF_MASK_TOKEN_ID, DF_MASK_TOKEN_ID];
-                    df0.scratch.q_tok_ids.copy_from_host_async(&qt0, &r0.stream)?;
-                    df0.scratch.anchor_id.copy_from_host_async(&[b0], &r0.stream)?;
-                    df0.scratch.q_pos0_dev.copy_from_host_async(&[p0], &r0.stream)?;
+                let r0_res = (|| -> Result<(), String> {
+                    let df0 = r0.dflash.as_ref().unwrap();
+                    let sm = hm_ref.small_i32.as_slice();
+                    if let Some((_, _, m0, m1)) = commit_now {
+                        let n0 = m0 + 1;
+                        let n1 = m1 + 1;
+                        r0.commit_spec_state_batch2(0, m0, 1, m1, m_ver)?;
+                        df0.scratch.ctx_pos.copy_from_host_async(&sm[296..304], &r0.stream)?;
+                        catrt_model::dflash::enqueue_push_context_kv(&r0.kernels, &r0.stream, df0, df0.scratch.kv_cache_5l.ptr, 0, 0, n0 as i32)?;
+                        catrt_model::dflash::enqueue_push_context_kv(&r0.kernels, &r0.stream, df0, df0.scratch.kv_cache_5l_b2.ptr, 4, 4, n1 as i32)?;
+                    }
+                    r0.scratch.positions.copy_from_host_async(&hm_ref.positions.as_slice()[..8], &r0.stream)?;
+                    r0.scratch.slot_map.copy_from_host_async(&hm_ref.slot_map.as_slice()[..8], &r0.stream)?;
+                    r0.scratch.comp_slot_map.copy_from_host_async(&hm_ref.comp_slot_map.as_slice()[..8], &r0.stream)?;
+                    r0.scratch.ngram_ctx.copy_from_host_async(&sm[20..24], &r0.stream)?;
+                    r0.scratch.qsa_num_groups.copy_from_host_async(&hm_ref.qsa_ng.as_slice()[..8], &r0.stream)?;
+                    df0.scratch.q_tok_ids.copy_from_host_async(&sm[304..308], &r0.stream)?;
+                    df0.scratch.anchor_id.copy_from_host_async(&sm[304..305], &r0.stream)?;
+                    df0.scratch.q_pos0_dev.copy_from_host_async(&sm[316..317], &r0.stream)?;
                     d0_s0.launch(&r0.stream)?;
-                    unsafe {
-                        catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r0.out_tok_host.host_ptr as *mut c_void, df0.scratch.draft_ids.ptr, k_steps * 4, r0.stream.raw), "b2 d0")?;
+                    {
+                        let mut aid = df0.scratch.anchor_id.ptr; let mut did = df0.scratch.draft_ids.ptr;
+                        let mut vto = r0.scratch.tok_ids.ptr; let mut doff = 0i32; let mut ks = k_steps as i32;
+                        let mut p = [&mut aid as *mut _ as *mut c_void, &mut did as *mut _ as *mut c_void, &mut vto as *mut _ as *mut c_void, &mut doff as *mut _ as *mut c_void, &mut ks as *mut _ as *mut c_void];
+                        unsafe { r0.kernels.dflash_draft_to_verify_toks_i32.launch((1, 1, 1), (32, 1, 1), 0, &r0.stream, &mut p)?; }
                     }
-                    let qt1 = [b1, DF_MASK_TOKEN_ID, DF_MASK_TOKEN_ID, DF_MASK_TOKEN_ID];
-                    df0.scratch.q_tok_ids.copy_from_host_async(&qt1, &r0.stream)?;
-                    df0.scratch.anchor_id.copy_from_host_async(&[b1], &r0.stream)?;
-                    df0.scratch.q_pos0_dev.copy_from_host_async(&[p1], &r0.stream)?;
+                    unsafe {
+                        catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r0.out_tok_host.host_ptr.add(8) as *mut c_void, df0.scratch.draft_ids.ptr, k_steps * 4, r0.stream.raw), "b2 d0")?;
+                    }
+                    df0.scratch.q_tok_ids.copy_from_host_async(&sm[312..316], &r0.stream)?;
+                    df0.scratch.anchor_id.copy_from_host_async(&sm[312..313], &r0.stream)?;
+                    df0.scratch.q_pos0_dev.copy_from_host_async(&sm[317..318], &r0.stream)?;
                     d0_s1.launch(&r0.stream)?;
-                    unsafe {
-                        catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r0.out_tok_host.host_ptr.add(4) as *mut c_void, df0.scratch.draft_ids.ptr, k_steps * 4, r0.stream.raw), "b2 d1")?;
+                    {
+                        let mut aid = df0.scratch.anchor_id.ptr; let mut did = df0.scratch.draft_ids.ptr;
+                        let mut vto = r0.scratch.tok_ids.ptr; let mut doff = 4i32; let mut ks = k_steps as i32;
+                        let mut p = [&mut aid as *mut _ as *mut c_void, &mut did as *mut _ as *mut c_void, &mut vto as *mut _ as *mut c_void, &mut doff as *mut _ as *mut c_void, &mut ks as *mut _ as *mut c_void];
+                        unsafe { r0.kernels.dflash_draft_to_verify_toks_i32.launch((1, 1, 1), (32, 1, 1), 0, &r0.stream, &mut p)?; }
                     }
-                    r0.stream.sync()?;
-                    d0_buf.copy_from_slice(&r0.out_tok_host.as_slice()[0..3]);
-                    d1_buf.copy_from_slice(&r0.out_tok_host.as_slice()[4..7]);
-                    Ok(())
-                })();
-                bd_ref.wait();
-                r0_d_res?;
-                if let Some(e) = err_ref.lock().unwrap().take() { return Err(e); }
-
-                // 2. Verify BOTH sequences in ONE M=8 CUDA graph pass!
-                *cmd_ref.lock().unwrap() = Cmd2::Round { b0, p0, ctx0, b1, p1, ctx1, drafts0: d0_buf, drafts1: d1_buf, phase: 1, m0: 0, m1: 0 };
-                bs_ref.wait();
-                let r0_v_res = (|| -> Result<(), String> {
-                    let t0 = [b0, d0_buf[0], d0_buf[1], d0_buf[2]];
-                    let t1 = [b1, d1_buf[0], d1_buf[1], d1_buf[2]];
-                    upload_batch2_dynamic(r0, &t0, p0, ctx0, &bt0, &t1, p1, ctx1, &bt1)?;
+                    unsafe {
+                        catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r0.out_tok_host.host_ptr.add(12) as *mut c_void, df0.scratch.draft_ids.ptr, k_steps * 4, r0.stream.raw), "b2 d1")?;
+                    }
                     if is_both_greedy {
                         va0.launch(&r0.stream)?;
                         unsafe {
@@ -501,24 +548,22 @@ pub fn run_dflash_batch2_session(
                         }
                     } else {
                         vl0.launch(&r0.stream)?;
-                        unsafe {
-                            catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r0.lm_gmax_host.host_ptr as *mut c_void, r0.scratch.lm_gmax.ptr, 8 * 4, r0.stream.raw), "b2v0 gm")?;
-                            catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r0.lm_se_host.host_ptr as *mut c_void, r0.scratch.lm_loc_sumexp.ptr, 8 * 4, r0.stream.raw), "b2v0 se")?;
-                            catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r0.lm_cnt_host.host_ptr as *mut c_void, r0.scratch.lm_cand_counts.ptr, 8 * 4, r0.stream.raw), "b2v0 cnt")?;
-                        }
+                        r0.enqueue_spec_filter_dtoh(8, true)?;
                     }
+                    r0.scratch.peer_flag.zero_async(&r0.stream)?;
                     r0.stream.sync()?;
+                    d0_buf.copy_from_slice(&r0.out_tok_host.as_slice()[8..11]);
+                    d1_buf.copy_from_slice(&r0.out_tok_host.as_slice()[12..15]);
                     if is_both_greedy {
                         tgt_buf.copy_from_slice(&r0.out_tok_host.as_slice()[..8]);
                     } else {
-                        gm0.copy_from_slice(&r0.lm_gmax_host.as_slice()[..8]);
-                        se0.copy_from_slice(&r0.lm_se_host.as_slice()[..8]);
-                        cnt0.copy_from_slice(&r0.lm_cnt_host.as_slice()[..8]);
+                        let (gm, se, cnt, rws) = r0.finish_spec_filter_rows(8, true)?;
+                        gm0 = gm; se0 = se; cnt0 = cnt; rows0 = rws;
                     }
                     Ok(())
                 })();
                 bd_ref.wait();
-                r0_v_res?;
+                r0_res?;
                 if let Some(e) = err_ref.lock().unwrap().take() { return Err(e); }
 
                 let ((m0, out0), (m1, out1)) = if is_both_greedy {
@@ -538,44 +583,11 @@ pub fn run_dflash_batch2_session(
                     o1.push(SampleOutcome { token: tgt_buf[4 + m1], logprob: 0.0, top_logprobs: Vec::new() });
                     ((m0, o0), (m1, o1))
                 } else {
-                    *cmd_ref.lock().unwrap() = Cmd2::Round { b0, p0, ctx0, b1, p1, ctx1, drafts0: d0_buf, drafts1: d1_buf, phase: 2, m0: 0, m1: 0 };
-                    bs_ref.wait();
-                    let mut ov0 = false;
-                    let r0_rf_res = (|| -> Result<Vec<Vec<(i32, f32)>>, String> {
-                        for row in 0..8 {
-                            let c0 = cnt0[row] as usize;
-                            if c0 > LM_FILTER_MAX_CANDS { ov0 = true; }
-                            else if c0 > 0 {
-                                let off = (row * LM_FILTER_MAX_CANDS * 4) as u64;
-                                unsafe {
-                                    catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r0.lm_cids_host.host_ptr.add(row * LM_FILTER_MAX_CANDS) as *mut c_void, r0.scratch.lm_cand_ids.ptr + off, c0 * 4, r0.stream.raw), "b2 cids0")?;
-                                    catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r0.lm_cvals_host.host_ptr.add(row * LM_FILTER_MAX_CANDS) as *mut c_void, r0.scratch.lm_cand_vals.ptr + off, c0 * 4, r0.stream.raw), "b2 cvals0")?;
-                                }
-                            }
-                        }
-                        r0.stream.sync()?;
-                        let ci = r0.lm_cids_host.as_slice();
-                        let cv = r0.lm_cvals_host.as_slice();
-                        let mut rows0 = Vec::with_capacity(8);
-                        for row in 0..8 {
-                            let c0 = cnt0[row] as usize;
-                            if c0 > 0 && c0 <= LM_FILTER_MAX_CANDS {
-                                let base = row * LM_FILTER_MAX_CANDS;
-                                let mut v = Vec::with_capacity(c0);
-                                for j in 0..c0 { v.push((ci[base + j], cv[base + j])); }
-                                rows0.push(v);
-                            } else { rows0.push(Vec::new()); }
-                        }
-                        Ok(rows0)
-                    })();
-                    bd_ref.wait();
-                    let rows0 = r0_rf_res?;
-                    if let Some(e) = err_ref.lock().unwrap().take() { return Err(e); }
                     let (se1, cnt1, rows1) = {
                         let mut g = filt_ref.lock().unwrap();
                         (g.0, g.1, std::mem::take(&mut g.2))
                     };
-                    let ov = ov0 || (0..8).any(|row| (cnt1[row] as usize) > LM_FILTER_MAX_CANDS);
+                    let ov = (0..8).any(|row| (cnt0[row] as usize) > LM_FILTER_MAX_CANDS || (cnt1[row] as usize) > LM_FILTER_MAX_CANDS);
                     let res0 = if !ov {
                         let mut ca = Vec::with_capacity(4);
                         let mut zt = Vec::with_capacity(4);
@@ -602,7 +614,7 @@ pub fn run_dflash_batch2_session(
                     } else { None };
                     if let (Some(a), Some(b)) = (res0, res1) { (a, b) } else {
                         let nb = 8 * VOCAB_LOCAL;
-                        *cmd_ref.lock().unwrap() = Cmd2::Round { b0, p0, ctx0, b1, p1, ctx1, drafts0: d0_buf, drafts1: d1_buf, phase: 3, m0: 0, m1: 0 };
+                        *cmd_ref.lock().unwrap() = Cmd2::ReadFull;
                         bs_ref.wait();
                         let r0_fl_res = r0.scratch.lm_logits_f16.copy_to_host(&mut r0.lm_logits_host.as_mut_slice()[..nb]);
                         bd_ref.wait();
@@ -620,22 +632,6 @@ pub fn run_dflash_batch2_session(
                         (a, b)
                     }
                 };
-
-                // 3. Enqueue Commit BOTH slots + push BOTH DFlash2 KV caches asynchronously while CPU emits SSE deltas!
-                *cmd_ref.lock().unwrap() = Cmd2::Round { b0, p0, ctx0, b1, p1, ctx1, drafts0: d0_buf, drafts1: d1_buf, phase: 4, m0, m1 };
-                bs_ref.wait();
-                let r0_enq_res = (|| -> Result<(), String> {
-                    let n0 = m0 + 1;
-                    let n1 = m1 + 1;
-                    let mut cpos = [0i32; 8];
-                    for j in 0..n0 { cpos[j] = p0 + (j as i32); }
-                    for j in 0..n1 { cpos[4 + j] = p1 + (j as i32); }
-                    r0.commit_spec_state_batch2(0, m0, 1, m1, m_ver)?;
-                    df0.scratch.ctx_pos.copy_from_host_async(&cpos, &r0.stream)?;
-                    catrt_model::dflash::enqueue_push_context_kv(&r0.kernels, &r0.stream, df0, df0.scratch.kv_cache_5l.ptr, 0, 0, n0 as i32)?;
-                    catrt_model::dflash::enqueue_push_context_kv(&r0.kernels, &r0.stream, df0, df0.scratch.kv_cache_5l_b2.ptr, 4, 4, n1 as i32)?;
-                    r0.scratch.peer_flag.zero_async(&r0.stream)
-                })();
 
                 metrics.accepted_tokens.fetch_add((m0 + m1) as u64, Ordering::Relaxed);
                 metrics.drafts.fetch_add(2, Ordering::Relaxed);
@@ -666,12 +662,14 @@ pub fn run_dflash_batch2_session(
                     }
                 }
 
-                let r0_sync_res = if r0_enq_res.is_ok() { r0.stream.sync() } else { r0_enq_res };
-                bd_ref.wait();
-                r0_sync_res?;
-                if let Some(e) = err_ref.lock().unwrap().take() { return Err(e); }
-
-                if !finished_out.is_empty() { break; }
+                pending_commit = Some((p0, p1, m0, m1));
+                if !finished_out.is_empty() {
+                    if finished_out.len() < 2 {
+                        // One sequence survives -> MUST commit its state before returning!
+                        flush_commit2(r0, &mut pending_commit)?;
+                    }
+                    break;
+                }
             }
             Ok(())
         })();

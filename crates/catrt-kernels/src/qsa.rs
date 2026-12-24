@@ -509,3 +509,162 @@ pub unsafe extern "ptx-kernel" fn qsa_indexer_score_f16(
         *scores_out.add((qi as usize) * (max_groups as usize) + g_u) = total * 0.08838834764831845f32;
     }
 }
+
+/// Wave 5 Persistent Dynamic-Range Batched QSA Indexer Score for Decode (`num_q = 1..=8`, 100% CUDA-graph safe)!
+/// Stages `iq[num_q, 4, 128]` into 8 KiB SMEM ONCE, loops ONLY up to `max(q_num_groups[0..num_q])` (eliminates
+/// 87.5%+ dead CTAs & dead `-1e30` HBM writes!), and reuses each `comp_k[g]` load across all same-seq queries (6x less HBM!).
+/// Grid: (160, 1, 1), Block: (128, 1, 1), smem: 8192 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn qsa_indexer_score_m8_f16(
+    iq: *const u16,            // [num_q, 4, 128] f16
+    comp_k_cache: *const u16,  // [num_blocks, comp_block_size, 128] f16
+    block_table: *const i32,   // [num_seqs, max_blocks_per_seq]
+    q_to_seq: *const i32,      // [num_q] (or null -> 0)
+    q_num_groups: *const i32,  // [num_q]
+    scores_out: *mut f32,      // [num_q, max_groups]
+    num_q: i32,
+    comp_block_size: i32,      // 1024
+    max_blocks_per_seq: i32,
+    max_groups: i32,
+) {
+    if num_q <= 0 || num_q > 8 || comp_block_size <= 0 || max_groups <= 0 {
+        return;
+    }
+    let tid = tid_x();
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    let m_u = num_q as usize;
+    let cbs = comp_block_size as usize;
+    let mb = max_blocks_per_seq as usize;
+    let mg_u = max_groups as usize;
+    let sb = smem_base_u32(); // s_iq[num_q][4][128] f16 <= 8192 B
+
+    // 1. Cooperatively stage iq[0..num_q, 0..4, 0..128] into SMEM once (0 bank conflicts!)
+    let total_u4 = (num_q as u32) * 64;
+    let mut idx = tid;
+    while idx < total_u4 {
+        let v = ldg_u4((iq as *const u32).add((idx as usize) * 4));
+        sts_u4(sb + idx * 16, v);
+        idx += 128;
+    }
+    bar_sync();
+
+    let mut vis_g = [0i32; 8];
+    let mut seqs = [0usize; 8];
+    let mut max_vis_g = 0i32;
+    let mut same_seq = true;
+    let mut qi = 0usize;
+    while qi < m_u {
+        let mut vg = *q_num_groups.add(qi);
+        if vg < 0 { vg = 0; } else if vg > max_groups { vg = max_groups; }
+        vis_g[qi] = vg;
+        if vg > max_vis_g { max_vis_g = vg; }
+        let sq = if q_to_seq.is_null() { 0usize } else { (*q_to_seq.add(qi)).max(0) as usize };
+        seqs[qi] = sq;
+        if sq != seqs[0] { same_seq = false; }
+        qi += 1;
+    }
+    if max_vis_g <= 0 {
+        return;
+    }
+
+    const INV_SQRT128: f32 = 0.08838834764831845f32;
+    let stride_g = (nctaid_x() * 4) as i32;
+    let lane_b = lane * 8;
+    let lane2 = (lane as usize) * 2;
+
+    let mut g = (ctaid_x() * 4 + warp) as i32;
+    if same_seq {
+        let bt_row = block_table.add(seqs[0] * mb);
+        while g < max_vis_g {
+            let g_u = g as usize;
+            let (bidx, boff) = if cbs == 1024 {
+                (g_u >> 10, g_u & 1023)
+            } else {
+                let mut q: u64;
+                core::arch::asm!("div.u64 {0}, {1}, {2};", out(reg64) q, in(reg64) g_u as u64, in(reg64) cbs as u64, options(pure, nomem, nostack));
+                let qu = q as usize;
+                (qu, g_u - qu * cbs)
+            };
+            let phys_i = *bt_row.add(bidx);
+            if phys_i >= 0 {
+                let ck_ptr = comp_k_cache.add(((phys_i as usize) * cbs + boff) * 128) as *const u32;
+                let c0 = ldg_u2(ck_ptr.add(lane2));
+                let (k0, k1) = cvt_f16x2_to_f32x2(c0[0]);
+                let (k2, k3) = cvt_f16x2_to_f32x2(c0[1]);
+
+                let mut q = 0usize;
+                while q < m_u {
+                    if g < vis_g[q] {
+                        let q_base = sb + ((q as u32) * 1024) + lane_b;
+                        let mut total = 0.0f32;
+                        let mut h = 0u32;
+                        while h < 4 {
+                            let qv = lds_u2(q_base + h * 256);
+                            let (a0, a1) = cvt_f16x2_to_f32x2(qv[0]);
+                            let (a2, a3) = cvt_f16x2_to_f32x2(qv[1]);
+                            let dot = warp_reduce_sum(a0 * k0 + a1 * k1 + a2 * k2 + a3 * k3);
+                            if dot > 0.0f32 { total += dot; }
+                            h += 1;
+                        }
+                        if lane == 0 {
+                            *scores_out.add(q * mg_u + g_u) = total * INV_SQRT128;
+                        }
+                    }
+                    q += 1;
+                }
+            } else if lane == 0 {
+                let mut q = 0usize;
+                while q < m_u {
+                    if g < vis_g[q] {
+                        *scores_out.add(q * mg_u + g_u) = -1.0e30f32;
+                    }
+                    q += 1;
+                }
+            }
+            g += stride_g;
+        }
+    } else {
+        while g < max_vis_g {
+            let g_u = g as usize;
+            let (bidx, boff) = if cbs == 1024 {
+                (g_u >> 10, g_u & 1023)
+            } else {
+                let mut q: u64;
+                core::arch::asm!("div.u64 {0}, {1}, {2};", out(reg64) q, in(reg64) g_u as u64, in(reg64) cbs as u64, options(pure, nomem, nostack));
+                let qu = q as usize;
+                (qu, g_u - qu * cbs)
+            };
+            let mut q = 0usize;
+            while q < m_u {
+                if g < vis_g[q] {
+                    let phys_i = *block_table.add(seqs[q] * mb + bidx);
+                    if phys_i >= 0 {
+                        let ck_ptr = comp_k_cache.add(((phys_i as usize) * cbs + boff) * 128) as *const u32;
+                        let c0 = ldg_u2(ck_ptr.add(lane2));
+                        let (k0, k1) = cvt_f16x2_to_f32x2(c0[0]);
+                        let (k2, k3) = cvt_f16x2_to_f32x2(c0[1]);
+                        let q_base = sb + ((q as u32) * 1024) + lane_b;
+                        let mut total = 0.0f32;
+                        let mut h = 0u32;
+                        while h < 4 {
+                            let qv = lds_u2(q_base + h * 256);
+                            let (a0, a1) = cvt_f16x2_to_f32x2(qv[0]);
+                            let (a2, a3) = cvt_f16x2_to_f32x2(qv[1]);
+                            let dot = warp_reduce_sum(a0 * k0 + a1 * k1 + a2 * k2 + a3 * k3);
+                            if dot > 0.0f32 { total += dot; }
+                            h += 1;
+                        }
+                        if lane == 0 {
+                            *scores_out.add(q * mg_u + g_u) = total * INV_SQRT128;
+                        }
+                    } else if lane == 0 {
+                        *scores_out.add(q * mg_u + g_u) = -1.0e30f32;
+                    }
+                }
+                q += 1;
+            }
+            g += stride_g;
+        }
+    }
+}

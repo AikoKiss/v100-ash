@@ -91,6 +91,8 @@ pub struct DFlashScratch {
     pub k_rot: DeviceBuf,           // [8, 128] f16
     pub v_buf: DeviceBuf,           // [8, 128] f16
     pub attn_out: DeviceBuf,        // [8, 1024] f16
+    pub attn_split_o: DeviceBuf,    // [64, 32, 128] f32 (1 MiB Split-KV HMMA scratch)
+    pub attn_split_ml: DeviceBuf,   // [64, 32, 2] f32 (16 KiB)
     pub gate_up: DeviceBuf,         // [8, 6144] f16
     pub mlp_inter: DeviceBuf,       // [8, 3072] f16
     pub row_scales: DeviceBuf,      // [8] f32
@@ -288,6 +290,8 @@ impl DFlashScratch {
             k_rot: a(DF_BLOCK_SIZE * DF_D * 2)?,
             v_buf: a(DF_BLOCK_SIZE * DF_D * 2)?,
             attn_out: a(DF_BLOCK_SIZE * DF_HQ_LOCAL * DF_D * 2)?,
+            attn_split_o: a(DF_BLOCK_SIZE * DF_HQ_LOCAL * 32 * DF_D * 4)?,
+            attn_split_ml: a(DF_BLOCK_SIZE * DF_HQ_LOCAL * 32 * 2 * 4)?,
             gate_up: a(DF_BLOCK_SIZE * 2 * DF_I_LOCAL * 2)?,
             mlp_inter: a(DF_BLOCK_SIZE * DF_I_LOCAL * 2)?,
             row_scales: a(DF_BLOCK_SIZE * 4)?,
@@ -353,7 +357,13 @@ pub fn enqueue_push_context_from_ptr_kv(
     let w = &df.weights;
     let sc = &df.scratch;
     // 1. fc: [num_ctx, 10240] -> [num_ctx, 2048]
-    if num_ctx <= 16 {
+    // For num_ctx <= 8, gemv_fp16_m8 hits 850 GB/s (0.049 ms vs 0.108 ms for m16_bn16!)
+    if num_ctx <= 8 {
+        k.linear_f16(
+            s, src_ptr, w.fc_w.ptr, sc.ctx_h.ptr, 0,
+            num_ctx, H_DIM as i32, (5 * H_DIM) as i32,
+        )?;
+    } else if num_ctx <= 16 {
         k.linear_f16_m16(
             s, src_ptr, w.fc_w.ptr, sc.ctx_h.ptr, 0,
             num_ctx, H_DIM as i32, (5 * H_DIM) as i32, 0, 1,
@@ -576,21 +586,34 @@ pub fn enqueue_propose_kv(
             ];
             unsafe { k.dflash_qkv_norm_rope_f16.launch((m as u32, 9, 1), (128, 1, 1), 544, s, &mut params)?; }
         }
-        // sliding-window GQA attention (with out_inv_scale = 1/256 for SM70 o_proj safety!)
+        // sliding-window GQA attention (Wave 6 Split-KV HMMA.884, out_inv_scale = 1/256 for SM70 o_proj safety!)
         {
             let layer_kv_ptr = kv_ptr + (l * 2 * DF_WINDOW * DF_D * 2) as u64;
+            let num_splits: i32 = if m <= 4 { 32 } else if m <= 6 { 24 } else { 16 };
+            let m_tiles = ((m * (DF_HQ_LOCAL as i32) + 15) / 16) as u32;
             let mut qi = sc.q_rot.ptr; let mut qk = sc.k_rot.ptr; let mut qv = sc.v_buf.ptr;
-            let mut kvl = layer_kv_ptr; let mut ao = sc.attn_out.ptr;
+            let mut kvl = layer_kv_ptr;
+            let mut po = sc.attn_split_o.ptr; let mut pml = sc.attn_split_ml.ptr;
+            let mut ao = sc.attn_out.ptr;
             let mut p0 = sc.q_pos0_dev.ptr; let mut mm = m; let mut win = DF_WINDOW as i32;
-            let mut cs = is_causal; let mut inv_s = 1.0f32 / 256.0f32;
+            let mut cs = is_causal; let mut ns = num_splits; let mut inv_s = 1.0f32 / 256.0f32;
             let mut params = [
                 &mut qi as *mut _ as *mut c_void, &mut qk as *mut _ as *mut c_void,
                 &mut qv as *mut _ as *mut c_void, &mut kvl as *mut _ as *mut c_void,
+                &mut po as *mut _ as *mut c_void, &mut pml as *mut _ as *mut c_void,
                 &mut ao as *mut _ as *mut c_void, &mut p0 as *mut _ as *mut c_void,
                 &mut mm as *mut _ as *mut c_void, &mut win as *mut _ as *mut c_void,
-                &mut cs as *mut _ as *mut c_void, &mut inv_s as *mut _ as *mut c_void,
+                &mut cs as *mut _ as *mut c_void, &mut ns as *mut _ as *mut c_void,
+                &mut inv_s as *mut _ as *mut c_void,
             ];
-            unsafe { k.dflash_sliding_attn_m8_f16.launch((((DF_HQ_LOCAL as u32) + 3) / 4, m as u32, 1), (128, 1, 1), 0, s, &mut params)?; }
+            unsafe { k.dflash_sliding_attn_splitkv_hmma_f16.launch((num_splits as u32, m_tiles, 1), (128, 1, 1), 16576, s, &mut params)?; }
+            let mut rparams = [
+                &mut po as *mut _ as *mut c_void, &mut pml as *mut _ as *mut c_void,
+                &mut ao as *mut _ as *mut c_void, &mut p0 as *mut _ as *mut c_void,
+                &mut mm as *mut _ as *mut c_void, &mut win as *mut _ as *mut c_void,
+                &mut ns as *mut _ as *mut c_void, &mut inv_s as *mut _ as *mut c_void,
+            ];
+            unsafe { k.dflash_sliding_attn_reduce_f16.launch((m as u32, DF_HQ_LOCAL as u32, 1), (128, 1, 1), 0, s, &mut rparams)?; }
         }
         // o_proj: [m, 1024] -> [m, 2048] + P2P mirror
         seq = seq.wrapping_add(1);
@@ -863,22 +886,35 @@ pub fn enqueue_propose_prof(
         }
         rec_e(2, e2, s)?;
 
-        // 3: sliding_attn
+        // 3: sliding_attn (Wave 6 Split-KV HMMA.884)
         let e3 = rec_s(s)?;
         {
             let layer_kv_ptr = sc.kv_cache_5l.ptr + (l * 2 * DF_WINDOW * DF_D * 2) as u64;
+            let num_splits: i32 = if m <= 4 { 32 } else if m <= 6 { 24 } else { 16 };
+            let m_tiles = ((m * (DF_HQ_LOCAL as i32) + 15) / 16) as u32;
             let mut qi = sc.q_rot.ptr; let mut qk = sc.k_rot.ptr; let mut qv = sc.v_buf.ptr;
-            let mut kvl = layer_kv_ptr; let mut ao = sc.attn_out.ptr;
+            let mut kvl = layer_kv_ptr;
+            let mut po = sc.attn_split_o.ptr; let mut pml = sc.attn_split_ml.ptr;
+            let mut ao = sc.attn_out.ptr;
             let mut p0 = sc.q_pos0_dev.ptr; let mut mm = m; let mut win = DF_WINDOW as i32;
-            let mut cs = is_causal; let mut inv_s = 1.0f32 / 256.0f32;
+            let mut cs = is_causal; let mut ns = num_splits; let mut inv_s = 1.0f32 / 256.0f32;
             let mut params = [
                 &mut qi as *mut _ as *mut c_void, &mut qk as *mut _ as *mut c_void,
                 &mut qv as *mut _ as *mut c_void, &mut kvl as *mut _ as *mut c_void,
+                &mut po as *mut _ as *mut c_void, &mut pml as *mut _ as *mut c_void,
                 &mut ao as *mut _ as *mut c_void, &mut p0 as *mut _ as *mut c_void,
                 &mut mm as *mut _ as *mut c_void, &mut win as *mut _ as *mut c_void,
-                &mut cs as *mut _ as *mut c_void, &mut inv_s as *mut _ as *mut c_void,
+                &mut cs as *mut _ as *mut c_void, &mut ns as *mut _ as *mut c_void,
+                &mut inv_s as *mut _ as *mut c_void,
             ];
-            unsafe { k.dflash_sliding_attn_m8_f16.launch((((DF_HQ_LOCAL as u32) + 3) / 4, m as u32, 1), (128, 1, 1), 0, s, &mut params)?; }
+            unsafe { k.dflash_sliding_attn_splitkv_hmma_f16.launch((num_splits as u32, m_tiles, 1), (128, 1, 1), 16576, s, &mut params)?; }
+            let mut rparams = [
+                &mut po as *mut _ as *mut c_void, &mut pml as *mut _ as *mut c_void,
+                &mut ao as *mut _ as *mut c_void, &mut p0 as *mut _ as *mut c_void,
+                &mut mm as *mut _ as *mut c_void, &mut win as *mut _ as *mut c_void,
+                &mut ns as *mut _ as *mut c_void, &mut inv_s as *mut _ as *mut c_void,
+            ];
+            unsafe { k.dflash_sliding_attn_reduce_f16.launch((m as u32, DF_HQ_LOCAL as u32, 1), (128, 1, 1), 0, s, &mut rparams)?; }
         }
         rec_e(3, e3, s)?;
 

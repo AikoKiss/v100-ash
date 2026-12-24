@@ -566,7 +566,10 @@ pub unsafe extern "ptx-kernel" fn mb_flash_attn_varlen_hmma_f16(
                 let alpha = fast_exp(old_m - new_m);
                 let pr = if active { fast_exp(sc - new_m) } else { 0.0 };
                 let l_sum = warp_reduce_sum(pr);
-                sts_u16(s_p + row * P_STRIDE + lane * 2, cvt_f32_to_f16(pr));
+                let pr_peer = shfl_bfly_f32(pr, 1);
+                if (lane & 1) == 0 {
+                    sts_u32(s_p + row * P_STRIDE + lane * 2, cvt_f32x2_to_f16x2(pr, pr_peer));
+                }
                 if lane == 0 {
                     sts_f32(s_m + row * 4, new_m);
                     sts_f32(s_l + row * 4, lds_f32(s_l + row * 4) * alpha + l_sum);

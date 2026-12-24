@@ -102,6 +102,7 @@ cuda_api! {
     cuMemcpyDtoHAsync_v2(dst: *mut c_void, src: CUdeviceptr, bytes: usize, s: CUstream) -> CUresult;
     cuMemcpyDtoDAsync_v2(dst: CUdeviceptr, src: CUdeviceptr, bytes: usize, s: CUstream) -> CUresult;
     cuMemsetD8Async(dst: CUdeviceptr, val: u8, n: usize, s: CUstream) -> CUresult;
+    cuMemsetD32_v2(dst: CUdeviceptr, val: u32, n: usize) -> CUresult;
     cuMemsetD32Async(dst: CUdeviceptr, val: u32, n: usize, s: CUstream) -> CUresult;
     cuStreamCreate(ph: *mut CUstream, flags: c_uint) -> CUresult;
     cuStreamDestroy_v2(s: CUstream) -> CUresult;
@@ -419,6 +420,11 @@ impl DeviceBuf {
     pub fn zero_async(&self, stream: &CudaStream) -> Result<(), String> {
         let d = driver()?;
         check(unsafe { (d.cuMemsetD8Async)(self.ptr, 0, self.bytes, stream.raw) }, "cuMemsetD8Async")
+    }
+
+    pub fn zero_u32_sync(&self) -> Result<(), String> {
+        let d = driver()?;
+        check(unsafe { (d.cuMemsetD32_v2)(self.ptr, 0, 1) }, "cuMemsetD32_v2")
     }
 
     pub fn copy_from_host<T>(&self, data: &[T]) -> Result<(), String> {

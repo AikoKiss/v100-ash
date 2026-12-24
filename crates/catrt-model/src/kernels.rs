@@ -15,20 +15,28 @@ pub struct Sm70Kernels {
     pub hc_combine_rms_norm_inj_p2p_f16: CudaFunc,
     pub hc_split_silu_inj_f16: CudaFunc,
     pub hc_up_mix_hmma_prefill: CudaFunc,
+    pub hc_up_mix_hmma_64x64_v2: CudaFunc,
+    pub hc_up_mix_hmma_32x32_v2: CudaFunc,
     pub hc_down_silu_hmma_64x128: CudaFunc,
     pub hc_down_reduce_silu_inj_f16: CudaFunc,
     pub hc_down_reduce_silu_inj_part_f16: CudaFunc,
     pub hc_pack_m8_down_inj_f16: CudaFunc,
     pub hc_pack_m8_up_f16: CudaFunc,
+    pub hc_pack_m8_up_bn8_f16: CudaFunc,
     pub hc_down_silu_inj_m8_packed: CudaFunc,
+    pub hc_down_silu_inj_fast_m8: CudaFunc,
     pub hc_up_mix_m8_packed: CudaFunc,
+    pub hc_up_mix_m8_packed_bn8: CudaFunc,
     // GEMM / P2P / LM head
     pub gemv_fp16_m8: CudaFunc,
     pub gemm_fp16_hmma_128x128_v2: CudaFunc,
     pub gemm_fp16_hmma_128x128_v3: CudaFunc,
+    pub gemm_fp16_hmma_128x128_w64x64: CudaFunc,
     pub gemm_fp16_hmma_64x64: CudaFunc,
+    pub gemm_fp16_hmma_64x64_v2: CudaFunc,
     pub gemm_fp16_hmma_32x32: CudaFunc,
     pub gemm_fp16_hmma_64x64_splitk: CudaFunc,
+    pub gemm_fp16_hmma_64x64_splitk_v2: CudaFunc,
     pub gemm_fp16_hmma_m16_bn16: CudaFunc,
     pub gemm_fp16_hmma_m16_splitk: CudaFunc,
     pub splitk_reduce_f32_to_f16: CudaFunc,
@@ -49,9 +57,11 @@ pub struct Sm70Kernels {
     // MoE NVFP4
     pub moe_softmax_topk8_f16: CudaFunc,
     pub moe_nvfp4_w13_swiglu_v2_m8: CudaFunc,
+    pub moe_nvfp4_w13_swiglu_v3_m8: CudaFunc,
     pub moe_nvfp4_w2_shared_grouped_p2p_m8: CudaFunc,
     pub moe_softmax_topk8_plan_fast_m8: CudaFunc,
     pub moe_router_shared_gu_fast_m8: CudaFunc,
+    pub moe_router_shared_gu_v2_m8: CudaFunc,
     pub moe_split_router_shared_swiglu_f16: CudaFunc,
     pub moe_plan_routes_prefill: CudaFunc,
     pub moe_plan_tiles_prefill: CudaFunc,
@@ -59,20 +69,30 @@ pub struct Sm70Kernels {
     pub moe_plan_tiles_prefill_bm16: CudaFunc,
     pub moe_nvfp4_w13_swiglu_hmma_prefill_bm16: CudaFunc,
     pub moe_nvfp4_w2_hmma_prefill_bm16_f16: CudaFunc,
+    pub moe_nvfp4_w13_swiglu_hmma_prefill_bm16_v2: CudaFunc,
+    pub moe_nvfp4_w2_hmma_prefill_bm16_v2_f16: CudaFunc,
     pub moe_nvfp4_w13_swiglu_hmma_prefill_bm32: CudaFunc,
     pub moe_nvfp4_w2_hmma_prefill_bm32_f16: CudaFunc,
+    pub moe_nvfp4_w13_swiglu_hmma_prefill_bm32_v2: CudaFunc,
+    pub moe_nvfp4_w2_hmma_prefill_bm32_v2_f16: CudaFunc,
     pub moe_nvfp4_w13_swiglu_hmma_prefill: CudaFunc,
     pub moe_nvfp4_w2_hmma_prefill_f16: CudaFunc,
+    pub moe_nvfp4_w13_swiglu_hmma_prefill_v2: CudaFunc,
+    pub moe_nvfp4_w2_hmma_prefill_v2_f16: CudaFunc,
     pub moe_reduce_8_shared_p2p_f16: CudaFunc,
     // GDN
     pub gdn_conv1d_silu_f16: CudaFunc,
     pub gdn_delta_rule_gated_norm_f16: CudaFunc,
     pub gdn_rmsnorm_gated_inplace_f16: CudaFunc,
     pub gdn_chunk_prep_qkv_gate_f16: CudaFunc,
+    pub gdn_chunk_prep_qkv_gate_v2_f16: CudaFunc,
     pub gdn_update_conv_state_f16: CudaFunc,
     pub gdn_chunk_prep_ap_sm70_f16: CudaFunc,
+    pub gdn_chunk_prep_ap_sm70_v2_f16: CudaFunc,
     pub gdn_chunk_recurrent_sm70_f32: CudaFunc,
+    pub gdn_chunk_recurrent_sm70_v2_f32: CudaFunc,
     pub gdn_chunk_gated_rmsnorm_f16: CudaFunc,
+    pub gdn_chunk_gated_rmsnorm_v2_f16: CudaFunc,
     // PLE
     pub ple_ngram_hash_i64: CudaFunc,
     pub ple_gather_uva_bf16_to_f16: CudaFunc,
@@ -86,10 +106,17 @@ pub struct Sm70Kernels {
     pub qsa_indexer_prep_f16: CudaFunc,
     pub qsa_update_raw_k_ring_f16: CudaFunc,
     pub qsa_indexer_score_f16: CudaFunc,
+    pub qsa_indexer_score_m8_f16: CudaFunc,
     pub qsa_indexer_score_hmma_f16: CudaFunc,
+    pub qsa_indexer_score_hmma_v2_f16: CudaFunc,
     pub qsa_topk_groups_expand_i32: CudaFunc,
+    pub qsa_topk_groups_expand_v2_i32: CudaFunc,
     pub qsa_fp8_causal_flash_hmma_f16: CudaFunc,
     pub qsa_fp8_sparse_attn_hmma_f16: CudaFunc,
+    pub qsa_fp8_sparse_attn_hmma_v2_f16: CudaFunc,
+    pub qsa_fp8_causal_flash_decode_splitkv_f16: CudaFunc,
+    pub qsa_fp8_sparse_attn_splitkv_hmma_f16: CudaFunc,
+    pub qsa_fp8_flash_decode_reduce_f16: CudaFunc,
     // DFlash2, Prefix State & Glue
     pub rms_norm_f16: CudaFunc,
     pub dflash_score_edges_f16: CudaFunc,
@@ -100,12 +127,15 @@ pub struct Sm70Kernels {
     pub dflash_ctx_kv_norm_rope_store_f16: CudaFunc,
     pub dflash_qkv_norm_rope_f16: CudaFunc,
     pub dflash_sliding_attn_m8_f16: CudaFunc,
+    pub dflash_sliding_attn_splitkv_hmma_f16: CudaFunc,
+    pub dflash_sliding_attn_reduce_f16: CudaFunc,
     pub dflash_silu_mul_scaled_f16: CudaFunc,
     pub dflash_p2p_finish_res_rmsnorm_f16: CudaFunc,
     pub lm_head_block_topk16_m8_f16: CudaFunc,
     pub lm_head_merge_topk16_p2p_f16: CudaFunc,
     pub tp2_merge_topk16_f16: CudaFunc,
     pub dflash_selector_greedy_walk_i32: CudaFunc,
+    pub dflash_draft_to_verify_toks_i32: CudaFunc,
     pub commit_spec_gdn_ple_kernel: CudaFunc,
     pub commit_spec_gdn_ple_batch2_kernel: CudaFunc,
     pub prefix_state_copy_kernel: CudaFunc,
@@ -130,19 +160,27 @@ impl Sm70Kernels {
             hc_combine_rms_norm_inj_p2p_f16: g("hc_combine_rms_norm_inj_p2p_f16")?,
             hc_split_silu_inj_f16: g("hc_split_silu_inj_f16")?,
             hc_up_mix_hmma_prefill: g("hc_up_mix_hmma_prefill")?,
+            hc_up_mix_hmma_64x64_v2: g_carve100("hc_up_mix_hmma_64x64_v2")?,
+            hc_up_mix_hmma_32x32_v2: g_carve100("hc_up_mix_hmma_32x32_v2")?,
             hc_down_silu_hmma_64x128: g("hc_down_silu_hmma_64x128")?,
             hc_down_reduce_silu_inj_f16: g("hc_down_reduce_silu_inj_f16")?,
             hc_down_reduce_silu_inj_part_f16: g("hc_down_reduce_silu_inj_part_f16")?,
             hc_pack_m8_down_inj_f16: g("hc_pack_m8_down_inj_f16")?,
             hc_pack_m8_up_f16: g("hc_pack_m8_up_f16")?,
+            hc_pack_m8_up_bn8_f16: g("hc_pack_m8_up_bn8_f16")?,
             hc_down_silu_inj_m8_packed: g("hc_down_silu_inj_m8_packed")?,
+            hc_down_silu_inj_fast_m8: g("hc_down_silu_inj_fast_m8")?,
             hc_up_mix_m8_packed: g("hc_up_mix_m8_packed")?,
+            hc_up_mix_m8_packed_bn8: g("hc_up_mix_m8_packed_bn8")?,
             gemv_fp16_m8: g("gemv_fp16_m8")?,
             gemm_fp16_hmma_128x128_v2: g("gemm_fp16_hmma_128x128_v2")?,
             gemm_fp16_hmma_128x128_v3: g("gemm_fp16_hmma_128x128_v3")?,
+            gemm_fp16_hmma_128x128_w64x64: g_carve100("gemm_fp16_hmma_128x128_w64x64")?,
             gemm_fp16_hmma_64x64: g("gemm_fp16_hmma_64x64")?,
+            gemm_fp16_hmma_64x64_v2: g_carve100("gemm_fp16_hmma_64x64_v2")?,
             gemm_fp16_hmma_32x32: g("gemm_fp16_hmma_32x32")?,
             gemm_fp16_hmma_64x64_splitk: g("gemm_fp16_hmma_64x64_splitk")?,
+            gemm_fp16_hmma_64x64_splitk_v2: g_carve100("gemm_fp16_hmma_64x64_splitk_v2")?,
             gemm_fp16_hmma_m16_bn16: g("gemm_fp16_hmma_m16_bn16")?,
             gemm_fp16_hmma_m16_splitk: g("gemm_fp16_hmma_m16_splitk")?,
             splitk_reduce_f32_to_f16: g("splitk_reduce_f32_to_f16")?,
@@ -162,9 +200,11 @@ impl Sm70Kernels {
             lm_logits_filter_sumexp_p2p_f16: g("lm_logits_filter_sumexp_p2p_f16")?,
             moe_softmax_topk8_f16: g("moe_softmax_topk8_f16")?,
             moe_nvfp4_w13_swiglu_v2_m8: g("moe_nvfp4_w13_swiglu_v2_m8")?,
+            moe_nvfp4_w13_swiglu_v3_m8: g("moe_nvfp4_w13_swiglu_v3_m8")?,
             moe_nvfp4_w2_shared_grouped_p2p_m8: g("moe_nvfp4_w2_shared_grouped_p2p_m8")?,
             moe_softmax_topk8_plan_fast_m8: g("moe_softmax_topk8_plan_fast_m8")?,
             moe_router_shared_gu_fast_m8: g("moe_router_shared_gu_fast_m8")?,
+            moe_router_shared_gu_v2_m8: g("moe_router_shared_gu_v2_m8")?,
             moe_split_router_shared_swiglu_f16: g("moe_split_router_shared_swiglu_f16")?,
             moe_plan_routes_prefill: g("moe_plan_routes_prefill")?,
             moe_plan_tiles_prefill: g("moe_plan_tiles_prefill")?,
@@ -172,23 +212,37 @@ impl Sm70Kernels {
             moe_plan_tiles_prefill_bm16: g("moe_plan_tiles_prefill_bm16")?,
             moe_nvfp4_w13_swiglu_hmma_prefill_bm16: g_carve100("moe_nvfp4_w13_swiglu_hmma_prefill_bm16")?,
             moe_nvfp4_w2_hmma_prefill_bm16_f16: g_carve100("moe_nvfp4_w2_hmma_prefill_bm16_f16")?,
+            moe_nvfp4_w13_swiglu_hmma_prefill_bm16_v2: g_carve100("moe_nvfp4_w13_swiglu_hmma_prefill_bm16_v2")?,
+            moe_nvfp4_w2_hmma_prefill_bm16_v2_f16: g_carve100("moe_nvfp4_w2_hmma_prefill_bm16_v2_f16")?,
             moe_nvfp4_w13_swiglu_hmma_prefill_bm32: g("moe_nvfp4_w13_swiglu_hmma_prefill_bm32")?,
             moe_nvfp4_w2_hmma_prefill_bm32_f16: g("moe_nvfp4_w2_hmma_prefill_bm32_f16")?,
+            moe_nvfp4_w13_swiglu_hmma_prefill_bm32_v2: g_carve100("moe_nvfp4_w13_swiglu_hmma_prefill_bm32_v2")?,
+            moe_nvfp4_w2_hmma_prefill_bm32_v2_f16: g_carve100("moe_nvfp4_w2_hmma_prefill_bm32_v2_f16")?,
             moe_nvfp4_w13_swiglu_hmma_prefill: g("moe_nvfp4_w13_swiglu_hmma_prefill")?,
             moe_nvfp4_w2_hmma_prefill_f16: g("moe_nvfp4_w2_hmma_prefill_f16")?,
+            moe_nvfp4_w13_swiglu_hmma_prefill_v2: g_carve100("moe_nvfp4_w13_swiglu_hmma_prefill_v2")?,
+            moe_nvfp4_w2_hmma_prefill_v2_f16: g_carve100("moe_nvfp4_w2_hmma_prefill_v2_f16")?,
             moe_reduce_8_shared_p2p_f16: g("moe_reduce_8_shared_p2p_f16")?,
             gdn_conv1d_silu_f16: g("gdn_conv1d_silu_f16")?,
             gdn_delta_rule_gated_norm_f16: g("gdn_delta_rule_gated_norm_f16")?,
             gdn_rmsnorm_gated_inplace_f16: g("gdn_rmsnorm_gated_inplace_f16")?,
             gdn_chunk_prep_qkv_gate_f16: g("gdn_chunk_prep_qkv_gate_f16")?,
+            gdn_chunk_prep_qkv_gate_v2_f16: g("gdn_chunk_prep_qkv_gate_v2_f16")?,
             gdn_update_conv_state_f16: g("gdn_update_conv_state_f16")?,
             gdn_chunk_prep_ap_sm70_f16: g("gdn_chunk_prep_ap_sm70_f16")?,
+            gdn_chunk_prep_ap_sm70_v2_f16: g_carve100("gdn_chunk_prep_ap_sm70_v2_f16")?,
             gdn_chunk_recurrent_sm70_f32: {
                 let f = g("gdn_chunk_recurrent_sm70_f32")?;
                 f.set_max_dynamic_smem(65152)?;
                 f
             },
+            gdn_chunk_recurrent_sm70_v2_f32: {
+                let f = g("gdn_chunk_recurrent_sm70_v2_f32")?;
+                f.set_max_dynamic_smem(61056)?;
+                f
+            },
             gdn_chunk_gated_rmsnorm_f16: g("gdn_chunk_gated_rmsnorm_f16")?,
+            gdn_chunk_gated_rmsnorm_v2_f16: g("gdn_chunk_gated_rmsnorm_v2_f16")?,
             ple_ngram_hash_i64: g("ple_ngram_hash_i64")?,
             ple_gather_uva_bf16_to_f16: g("ple_gather_uva_bf16_to_f16")?,
             ple_gate_norm_f16: g("ple_gate_norm_f16")?,
@@ -200,10 +254,17 @@ impl Sm70Kernels {
             qsa_indexer_prep_f16: g("qsa_indexer_prep_f16")?,
             qsa_update_raw_k_ring_f16: g("qsa_update_raw_k_ring_f16")?,
             qsa_indexer_score_f16: g("qsa_indexer_score_f16")?,
+            qsa_indexer_score_m8_f16: g("qsa_indexer_score_m8_f16")?,
             qsa_indexer_score_hmma_f16: g("qsa_indexer_score_hmma_f16")?,
+            qsa_indexer_score_hmma_v2_f16: g_carve100("qsa_indexer_score_hmma_v2_f16")?,
             qsa_topk_groups_expand_i32: g("qsa_topk_groups_expand_i32")?,
+            qsa_topk_groups_expand_v2_i32: g("qsa_topk_groups_expand_v2_i32")?,
             qsa_fp8_causal_flash_hmma_f16: g_carve100("qsa_fp8_causal_flash_hmma_f16")?,
             qsa_fp8_sparse_attn_hmma_f16: g_carve100("qsa_fp8_sparse_attn_hmma_f16")?,
+            qsa_fp8_sparse_attn_hmma_v2_f16: g_carve100("qsa_fp8_sparse_attn_hmma_v2_f16")?,
+            qsa_fp8_causal_flash_decode_splitkv_f16: g_carve100("qsa_fp8_causal_flash_decode_splitkv_f16")?,
+            qsa_fp8_sparse_attn_splitkv_hmma_f16: g_carve100("qsa_fp8_sparse_attn_splitkv_hmma_f16")?,
+            qsa_fp8_flash_decode_reduce_f16: g("qsa_fp8_flash_decode_reduce_f16")?,
             rms_norm_f16: g("rms_norm_f16")?,
             dflash_score_edges_f16: g("dflash_score_edges_f16")?,
             copy_aux_tap_f16: g("copy_aux_tap_f16")?,
@@ -213,12 +274,15 @@ impl Sm70Kernels {
             dflash_ctx_kv_norm_rope_store_f16: g("dflash_ctx_kv_norm_rope_store_f16")?,
             dflash_qkv_norm_rope_f16: g("dflash_qkv_norm_rope_f16")?,
             dflash_sliding_attn_m8_f16: g("dflash_sliding_attn_m8_f16")?,
+            dflash_sliding_attn_splitkv_hmma_f16: g_carve100("dflash_sliding_attn_splitkv_hmma_f16")?,
+            dflash_sliding_attn_reduce_f16: g("dflash_sliding_attn_reduce_f16")?,
             dflash_silu_mul_scaled_f16: g("dflash_silu_mul_scaled_f16")?,
             dflash_p2p_finish_res_rmsnorm_f16: g("dflash_p2p_finish_res_rmsnorm_f16")?,
             lm_head_block_topk16_m8_f16: g("lm_head_block_topk16_m8_f16")?,
             lm_head_merge_topk16_p2p_f16: g("lm_head_merge_topk16_p2p_f16")?,
             tp2_merge_topk16_f16: g("tp2_merge_topk16_f16")?,
             dflash_selector_greedy_walk_i32: g("dflash_selector_greedy_walk_i32")?,
+            dflash_draft_to_verify_toks_i32: g("dflash_draft_to_verify_toks_i32")?,
             commit_spec_gdn_ple_kernel: g("commit_spec_gdn_ple_kernel")?,
             commit_spec_gdn_ple_batch2_kernel: g("commit_spec_gdn_ple_batch2_kernel")?,
             prefix_state_copy_kernel: g("prefix_state_copy_kernel")?,
@@ -255,18 +319,22 @@ impl Sm70Kernels {
         } else if m <= 16 && (k & 63) == 0 && n >= 512 {
             let gx = ((n + 15) / 16) as u32;
             unsafe { self.gemm_fp16_hmma_m16_bn16.launch((gx, 1, 1), (128, 1, 1), 9216, stream, &mut params) }
-        } else if m <= 32 || (m <= 128 && (((m + 63) / 64) * ((n + 63) / 64)) < 80) {
+        } else if m <= 32 || (m <= 64 && n <= 2048) {
             let gx = ((n + 31) / 32) as u32;
             let gy = ((m + 31) / 32) as u32;
             unsafe { self.gemm_fp16_hmma_32x32.launch((gx, gy, 1), (128, 1, 1), 10240, stream, &mut params) }
-        } else if m <= 256 || n <= 1024 {
+        } else if (k & 31) == 0 && ((m >= 256 && n >= 4096) || (m >= 512 && n >= 1536) || (m >= 1024 && n >= 768)) {
+            let gx = ((n + 127) / 128) as u32;
+            let gy = ((m + 127) / 128) as u32;
+            unsafe { self.gemm_fp16_hmma_128x128_w64x64.launch((gx, gy, 1), (128, 1, 1), 32768, stream, &mut params) }
+        } else if (k & 31) == 0 {
+            let gx = ((n + 63) / 64) as u32;
+            let gy = ((m + 63) / 64) as u32;
+            unsafe { self.gemm_fp16_hmma_64x64_v2.launch((gx, gy, 1), (128, 1, 1), 16384, stream, &mut params) }
+        } else {
             let gx = ((n + 63) / 64) as u32;
             let gy = ((m + 63) / 64) as u32;
             unsafe { self.gemm_fp16_hmma_64x64.launch((gx, gy, 1), (128, 1, 1), 20480, stream, &mut params) }
-        } else {
-            let gx = ((n + 127) / 128) as u32;
-            let gy = ((m + 127) / 128) as u32;
-            unsafe { self.gemm_fp16_hmma_128x128_v3.launch((gx, gy, 1), (256, 1, 1), 40960, stream, &mut params) }
         }
     }
 
@@ -297,7 +365,11 @@ impl Sm70Kernels {
             ];
             let gx = ((n + 63) / 64) as u32;
             let gy = ((m + 63) / 64) as u32;
-            unsafe { self.gemm_fp16_hmma_64x64_splitk.launch((gx, gy, k_splits as u32), (128, 1, 1), 20480, stream, &mut params)?; }
+            if (k & 31) == 0 {
+                unsafe { self.gemm_fp16_hmma_64x64_splitk_v2.launch((gx, gy, k_splits as u32), (128, 1, 1), 16384, stream, &mut params)?; }
+            } else {
+                unsafe { self.gemm_fp16_hmma_64x64_splitk.launch((gx, gy, k_splits as u32), (128, 1, 1), 20480, stream, &mut params)?; }
+            }
         }
         {
             let mut p = partial_f32; let mut out = c; let mut peer: CUdeviceptr = 0;

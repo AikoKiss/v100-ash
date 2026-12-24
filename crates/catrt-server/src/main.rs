@@ -1104,6 +1104,7 @@ async fn main() -> Result<(), String> {
         .map_err(|e| format!("bind {addr} failed: {e}"))?;
     eprintln!("[catrt-server] READY on http://{addr} (models: {SERVED_MODELS:?})");
     axum::serve(listener, app)
+        .tcp_nodelay(true)
         .await
         .map_err(|e| format!("server error: {e}"))
 }

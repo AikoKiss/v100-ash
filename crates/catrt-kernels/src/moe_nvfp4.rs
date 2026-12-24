@@ -214,6 +214,88 @@ pub unsafe extern "ptx-kernel" fn moe_softmax_topk8_plan_fast_m8(
     let s_wsum = smem.add(64);  // [8] i32 (256..288B)
     let s_wpref = smem.add(72); // [8] i32 (288..320B)
 
+    // Ultra-fast M=1 path: ZERO bar_sync(), ZERO Phase 2 (all 8 top experts are strictly distinct!)
+    if m_u == 1 {
+        if warp != 0 {
+            return;
+        }
+        let lv = ldg_u4(logits.add(lane * 8) as *const u32);
+        let (v0, v1) = cvt_f16x2_to_f32x2(lv[0]);
+        let (v2, v3) = cvt_f16x2_to_f32x2(lv[1]);
+        let (v4, v5) = cvt_f16x2_to_f32x2(lv[2]);
+        let (v6, v7) = cvt_f16x2_to_f32x2(lv[3]);
+        let mut lmax = v0;
+        if v1 > lmax { lmax = v1; }
+        if v2 > lmax { lmax = v2; }
+        if v3 > lmax { lmax = v3; }
+        if v4 > lmax { lmax = v4; }
+        if v5 > lmax { lmax = v5; }
+        if v6 > lmax { lmax = v6; }
+        if v7 > lmax { lmax = v7; }
+        let gmax = warp_reduce_max(lmax);
+
+        let e0 = fast_exp(v0 - gmax); let e1 = fast_exp(v1 - gmax);
+        let e2 = fast_exp(v2 - gmax); let e3 = fast_exp(v3 - gmax);
+        let e4 = fast_exp(v4 - gmax); let e5 = fast_exp(v5 - gmax);
+        let e6 = fast_exp(v6 - gmax); let e7 = fast_exp(v7 - gmax);
+        let inv_sum = 1.0f32 / warp_reduce_sum(e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7);
+
+        let (mut p0, mut p1, mut p2, mut p3) = (e0 * inv_sum, e1 * inv_sum, e2 * inv_sum, e3 * inv_sum);
+        let (mut p4, mut p5, mut p6, mut p7) = (e4 * inv_sum, e5 * inv_sum, e6 * inv_sum, e7 * inv_sum);
+        let base_e = (lane * 8) as i32;
+        let mut my_top_w = 0.0f32;
+        let mut w_sum = 0.0f32;
+        let mut k = 0usize;
+        while k < 8 {
+            let mut bv = p0; let mut bi = base_e;
+            if p1 > bv { bv = p1; bi = base_e + 1; }
+            if p2 > bv { bv = p2; bi = base_e + 2; }
+            if p3 > bv { bv = p3; bi = base_e + 3; }
+            if p4 > bv { bv = p4; bi = base_e + 4; }
+            if p5 > bv { bv = p5; bi = base_e + 5; }
+            if p6 > bv { bv = p6; bi = base_e + 6; }
+            if p7 > bv { bv = p7; bi = base_e + 7; }
+            let mut off = 16u32;
+            while off > 0 {
+                let ov = shfl_bfly_f32(bv, off);
+                let oi = shfl_idx_u32(bi as u32, (lane as u32) ^ off) as i32;
+                if ov > bv || (ov == bv && oi < bi) {
+                    bv = ov;
+                    bi = oi;
+                }
+                off >>= 1;
+            }
+            if lane == 0 {
+                *topk_ids.add(k) = bi;
+                *active_experts.add(k) = bi;
+                *active_counts.add(k) = 1;
+                *active_slots.add(k * 8) = k as i32;
+            }
+            if lane == k {
+                my_top_w = bv;
+            }
+            w_sum += bv;
+            let li = bi - base_e;
+            if li == 0 { p0 = -1.0f32; }
+            else if li == 1 { p1 = -1.0f32; }
+            else if li == 2 { p2 = -1.0f32; }
+            else if li == 3 { p3 = -1.0f32; }
+            else if li == 4 { p4 = -1.0f32; }
+            else if li == 5 { p5 = -1.0f32; }
+            else if li == 6 { p6 = -1.0f32; }
+            else if li == 7 { p7 = -1.0f32; }
+            k += 1;
+        }
+        if lane < 8 {
+            let inv_w = 1.0f32 / w_sum;
+            *topk_weights.add(lane) = my_top_w * inv_w;
+        }
+        if lane == 0 {
+            *num_active_out = 8;
+        }
+        return;
+    }
+
     // Phase 1: Parallel per-token softmax + TopK=8 (1 warp per token, zero bar_sync, ZERO local stack)
     if warp < m_u {
         let lv = ldg_u4(logits.add(warp * 256 + lane * 8) as *const u32);
@@ -288,13 +370,17 @@ pub unsafe extern "ptx-kernel" fn moe_softmax_topk8_plan_fast_m8(
     }
     bar_sync();
 
-    // Phase 2: All 256 threads scan s_topk[0..m*8] in parallel (1 thread per expert, ZERO local stack)
+    // Phase 2: All 256 threads scan s_topk[0..m*8] ONCE in parallel, packing matching slot indices into u64!
     let total = m_u * 8;
     let me = tid as i32;
     let mut cnt = 0i32;
+    let mut packed_slots = 0u64;
     let mut idx = 0usize;
     while idx < total {
         if *s_topk.add(idx) == me {
+            if cnt < 8 {
+                packed_slots |= (idx as u64) << ((cnt as u32) * 8);
+            }
             cnt += 1;
         }
         idx += 1;
@@ -332,18 +418,149 @@ pub unsafe extern "ptx-kernel" fn moe_softmax_topk8_plan_fast_m8(
         *active_experts.add(dst) = me;
         *active_counts.add(dst) = cnt;
         let sb = active_slots.add(dst * 8);
+        let n_wr = if cnt < 8 { cnt as usize } else { 8usize };
         let mut c2 = 0usize;
-        let mut idx2 = 0usize;
-        while idx2 < total {
-            if *s_topk.add(idx2) == me && c2 < 8 {
-                *sb.add(c2) = idx2 as i32;
-                c2 += 1;
-            }
-            idx2 += 1;
+        while c2 < n_wr {
+            *sb.add(c2) = ((packed_slots >> ((c2 as u32) * 8)) & 0xFF) as i32;
+            c2 += 1;
         }
     }
     if tid == 0 {
         *num_active_out = total_active;
+    }
+}
+
+/// Fused 256-CTA (no 513th straggler!) MoE Router + Shared Gate/Up SwiGLU + Shared Router Sigmoid for M <= 8.
+/// Reuses `x` ONCE across all 3 rows (`router[r]`, `sh_g[r]`, `sh_u[r]`) per CTA! CTA 0 also computes `sh_r[0]`.
+/// Grid: (256, 1, 1), Block: (128, 1, 1), smem: 384 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn moe_router_shared_gu_v2_m8(
+    x: *const u32,               // [M, 1024] u32 (= 2048 f16)
+    router_sh_gu_w: *const u32,  // [776, 1024] u32
+    logits_out: *mut u16,        // [M, 256] f16
+    sh_inter_out: *mut u16,      // [M, 256] f16
+    sh_sig_out: *mut f32,        // [M] f32
+    m: i32,
+) {
+    let r = ctaid_x() as usize; // 0..255
+    let tid = tid_x() as usize; // 0..127
+    let warp = tid >> 5;        // 0..3
+    let lane = tid & 31;
+    let m_u = m as usize;
+    let c0 = tid * 4;
+    let c1 = c0 + 512;
+    let smem = dyn_smem_ptr() as *mut f32; // [3, 8, 4] f32 = 384 B
+
+    let wr_p = router_sh_gu_w.add(r * 1024);
+    let wg_p = router_sh_gu_w.add((256 + r) * 1024);
+    let wu_p = router_sh_gu_w.add((512 + r) * 1024);
+
+    if m_u == 1 {
+        let xv0 = ldg_u4(x.add(c0));
+        let xv1 = ldg_u4(x.add(c1));
+        let ar = dot16_u4_f16x2_f32(xv0, ldcs_u4(wr_p.add(c0)), xv1, ldcs_u4(wr_p.add(c1)), 0.0f32);
+        let ag = dot16_u4_f16x2_f32(xv0, ldcs_u4(wg_p.add(c0)), xv1, ldcs_u4(wg_p.add(c1)), 0.0f32);
+        let au = dot16_u4_f16x2_f32(xv0, ldcs_u4(wu_p.add(c0)), xv1, ldcs_u4(wu_p.add(c1)), 0.0f32);
+        let sr = warp_reduce_sum(ar);
+        let sg = warp_reduce_sum(ag);
+        let su = warp_reduce_sum(au);
+        if lane == 0 {
+            *smem.add(warp) = sr;
+            *smem.add(4 + warp) = sg;
+            *smem.add(8 + warp) = su;
+        }
+        bar_sync();
+        if tid == 0 {
+            let vr = *smem + *smem.add(1) + *smem.add(2) + *smem.add(3);
+            let vg = *smem.add(4) + *smem.add(5) + *smem.add(6) + *smem.add(7);
+            let vu = *smem.add(8) + *smem.add(9) + *smem.add(10) + *smem.add(11);
+            *logits_out.add(r) = cvt_f32_to_f16(vr);
+            *sh_inter_out.add(r) = cvt_f32_to_f16(fast_silu(vg) * vu);
+        }
+        if r == 0 {
+            let ws_p = router_sh_gu_w.add(768 * 1024);
+            let ash = dot16_u4_f16x2_f32(xv0, ldcs_u4(ws_p.add(c0)), xv1, ldcs_u4(ws_p.add(c1)), 0.0f32);
+            let ssh = warp_reduce_sum(ash);
+            bar_sync();
+            if lane == 0 { *smem.add(warp) = ssh; }
+            bar_sync();
+            if tid == 0 {
+                let v = *smem + *smem.add(1) + *smem.add(2) + *smem.add(3);
+                *sh_sig_out = fast_sigmoid(v);
+            }
+        }
+        return;
+    }
+
+    let wr0 = ldcs_u4(wr_p.add(c0)); let wr1 = ldcs_u4(wr_p.add(c1));
+    let wg0 = ldcs_u4(wg_p.add(c0)); let wg1 = ldcs_u4(wg_p.add(c1));
+    let wu0 = ldcs_u4(wu_p.add(c0)); let wu1 = ldcs_u4(wu_p.add(c1));
+
+    let (mut r0, mut r1, mut r2, mut r3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut r4, mut r5, mut r6, mut r7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut g0, mut g1, mut g2, mut g3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut g4, mut g5, mut g6, mut g7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut u0, mut u1, mut u2, mut u3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut u4, mut u5, mut u6, mut u7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+
+    macro_rules! do_3 {
+        ($i:expr, $ra:expr, $ga:expr, $ua:expr) => {
+            if m_u > $i {
+                let xv0 = ldg_u4(x.add($i * 1024 + c0));
+                let xv1 = ldg_u4(x.add($i * 1024 + c1));
+                $ra = dot16_u4_f16x2_f32(xv0, wr0, xv1, wr1, $ra);
+                $ga = dot16_u4_f16x2_f32(xv0, wg0, xv1, wg1, $ga);
+                $ua = dot16_u4_f16x2_f32(xv0, wu0, xv1, wu1, $ua);
+            }
+        };
+    }
+    do_3!(0, r0, g0, u0); do_3!(1, r1, g1, u1); do_3!(2, r2, g2, u2); do_3!(3, r3, g3, u3);
+    do_3!(4, r4, g4, u4); do_3!(5, r5, g5, u5); do_3!(6, r6, g6, u6); do_3!(7, r7, g7, u7);
+
+    macro_rules! wr3 {
+        ($i:expr, $ra:expr, $ga:expr, $ua:expr) => {
+            if m_u > $i {
+                let sr = warp_reduce_sum($ra);
+                let sg = warp_reduce_sum($ga);
+                let su = warp_reduce_sum($ua);
+                if lane == 0 {
+                    *smem.add($i * 4 + warp) = sr;
+                    *smem.add(32 + $i * 4 + warp) = sg;
+                    *smem.add(64 + $i * 4 + warp) = su;
+                }
+            }
+        };
+    }
+    wr3!(0, r0, g0, u0); wr3!(1, r1, g1, u1); wr3!(2, r2, g2, u2); wr3!(3, r3, g3, u3);
+    wr3!(4, r4, g4, u4); wr3!(5, r5, g5, u5); wr3!(6, r6, g6, u6); wr3!(7, r7, g7, u7);
+    bar_sync();
+
+    if tid < m_u {
+        let vr = *smem.add(tid * 4) + *smem.add(tid * 4 + 1) + *smem.add(tid * 4 + 2) + *smem.add(tid * 4 + 3);
+        let vg = *smem.add(32 + tid * 4) + *smem.add(32 + tid * 4 + 1) + *smem.add(32 + tid * 4 + 2) + *smem.add(32 + tid * 4 + 3);
+        let vu = *smem.add(64 + tid * 4) + *smem.add(64 + tid * 4 + 1) + *smem.add(64 + tid * 4 + 2) + *smem.add(64 + tid * 4 + 3);
+        *logits_out.add(tid * 256 + r) = cvt_f32_to_f16(vr);
+        *sh_inter_out.add(tid * 256 + r) = cvt_f32_to_f16(fast_silu(vg) * vu);
+    }
+
+    if r == 0 {
+        let ws_p = router_sh_gu_w.add(768 * 1024);
+        let ws0 = ldcs_u4(ws_p.add(c0));
+        let ws1 = ldcs_u4(ws_p.add(c1));
+        bar_sync();
+        let mut ti = 0usize;
+        while ti < m_u {
+            let xv0 = ldg_u4(x.add(ti * 1024 + c0));
+            let xv1 = ldg_u4(x.add(ti * 1024 + c1));
+            let s = warp_reduce_sum(dot16_u4_f16x2_f32(xv0, ws0, xv1, ws1, 0.0f32));
+            if lane == 0 { *smem.add(ti * 4 + warp) = s; }
+            ti += 1;
+        }
+        bar_sync();
+        if tid < m_u {
+            let v = *smem.add(tid * 4) + *smem.add(tid * 4 + 1) + *smem.add(tid * 4 + 2) + *smem.add(tid * 4 + 3);
+            *sh_sig_out.add(tid) = fast_sigmoid(v);
+        }
     }
 }
 
@@ -644,6 +861,195 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_v2_m8(
             }
             if t0 + 4 < cnt { bar_sync(); }
             t0 += 4;
+        }
+    }
+}
+
+/// Low-register (<= 72 regs -> 2x SM occupancy!) Pure-Rust SM70 NVFP4 QPN2 W13 + SwiGLU for M <= 8.
+/// Splits 32-elem K-step into two 16-elem halves (halves live `x` regs) & uses 2-tok batches in `cnt > 1`.
+/// Grid: (I_local / 16 = 16, M * 8, 1), Block: (128, 1, 1), smem: 2048 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_v3_m8(
+    x: *const u32,
+    gate_codes: *const u32,
+    gate_scales: *const u32,
+    up_codes: *const u32,
+    up_scales: *const u32,
+    active_experts: *const i32,
+    active_counts: *const i32,
+    active_slots: *const i32,
+    num_active: *const i32,
+    inter_out: *mut u16,
+    i_local: i32,
+) {
+    let slot_idx = ctaid_y() as i32;
+    if slot_idx >= *num_active {
+        return;
+    }
+    let n_blk = ctaid_x() as usize;
+    let tid = tid_x() as usize;
+    let hw = tid >> 4;
+    let r = tid & 15;
+
+    let s_red = dyn_smem_ptr() as *mut f32;
+
+    let expert = *active_experts.add(slot_idx as usize) as usize;
+    let cnt = *active_counts.add(slot_idx as usize) as usize;
+
+    let nb_total = (i_local as usize) >> 4;
+    let tile_idx = expert * nb_total + n_blk;
+    let gc_base = gate_codes.add(tile_idx * 64 * 64);
+    let gs_base = gate_scales.add(tile_idx * 64 * 16);
+    let uc_base = up_codes.add(tile_idx * 64 * 64);
+    let us_base = up_scales.add(tile_idx * 64 * 16);
+
+    if cnt == 1 {
+        let enc = *active_slots.add((slot_idx as usize) * 8) as usize;
+        let x_tok = x.add((enc >> 3) * 1024);
+        let mut g_acc = 0.0f32;
+        let mut u_acc = 0.0f32;
+        let mut kb = hw;
+        while kb < 64 {
+            let gc = ldcs_u4(gc_base.add(kb * 64 + r * 4));
+            let gsw = *gs_base.add(kb * 16 + r);
+            let uc = ldcs_u4(uc_base.add(kb * 64 + r * 4));
+            let usw = *us_base.add(kb * 16 + r);
+            let xp = x_tok.add(kb * 16);
+            // Half 0 (16 elems): reuse x0, x1 across gate & up -> only 8 live x regs!
+            {
+                let x0 = ldg_u4(xp);
+                let x1 = ldg_u4(xp.add(4));
+                let gs0_h = gsw & 0xFFFF; let gs0_h2 = gs0_h | (gs0_h << 16);
+                let gw0 = deq_e2m1x8_prescaled_f16x2(gc[0], gs0_h2);
+                let mut gh0 = mul_rn_f16x2(gw0[0], x0[0]);
+                gh0 = fma_rn_f16x2(gw0[1], x0[1], gh0);
+                gh0 = fma_rn_f16x2(gw0[2], x0[2], gh0);
+                gh0 = fma_rn_f16x2(gw0[3], x0[3], gh0);
+                let gw1 = deq_e2m1x8_prescaled_f16x2(gc[1], gs0_h2);
+                gh0 = fma_rn_f16x2(gw1[0], x1[0], gh0);
+                gh0 = fma_rn_f16x2(gw1[1], x1[1], gh0);
+                gh0 = fma_rn_f16x2(gw1[2], x1[2], gh0);
+                gh0 = fma_rn_f16x2(gw1[3], x1[3], gh0);
+                let (ga0, ga1) = cvt_f16x2_to_f32x2(gh0);
+                g_acc += ga0 + ga1;
+
+                let us0_h = usw & 0xFFFF; let us0_h2 = us0_h | (us0_h << 16);
+                let uw0 = deq_e2m1x8_prescaled_f16x2(uc[0], us0_h2);
+                let mut uh0 = mul_rn_f16x2(uw0[0], x0[0]);
+                uh0 = fma_rn_f16x2(uw0[1], x0[1], uh0);
+                uh0 = fma_rn_f16x2(uw0[2], x0[2], uh0);
+                uh0 = fma_rn_f16x2(uw0[3], x0[3], uh0);
+                let uw1 = deq_e2m1x8_prescaled_f16x2(uc[1], us0_h2);
+                uh0 = fma_rn_f16x2(uw1[0], x1[0], uh0);
+                uh0 = fma_rn_f16x2(uw1[1], x1[1], uh0);
+                uh0 = fma_rn_f16x2(uw1[2], x1[2], uh0);
+                uh0 = fma_rn_f16x2(uw1[3], x1[3], uh0);
+                let (ua0, ua1) = cvt_f16x2_to_f32x2(uh0);
+                u_acc += ua0 + ua1;
+            }
+            // Half 1 (16 elems): reuse x2, x3 across gate & up!
+            {
+                let x2 = ldg_u4(xp.add(8));
+                let x3 = ldg_u4(xp.add(12));
+                let gs1_h = gsw >> 16; let gs1_h2 = gs1_h | (gs1_h << 16);
+                let gw2 = deq_e2m1x8_prescaled_f16x2(gc[2], gs1_h2);
+                let mut gh1 = mul_rn_f16x2(gw2[0], x2[0]);
+                gh1 = fma_rn_f16x2(gw2[1], x2[1], gh1);
+                gh1 = fma_rn_f16x2(gw2[2], x2[2], gh1);
+                gh1 = fma_rn_f16x2(gw2[3], x2[3], gh1);
+                let gw3 = deq_e2m1x8_prescaled_f16x2(gc[3], gs1_h2);
+                gh1 = fma_rn_f16x2(gw3[0], x3[0], gh1);
+                gh1 = fma_rn_f16x2(gw3[1], x3[1], gh1);
+                gh1 = fma_rn_f16x2(gw3[2], x3[2], gh1);
+                gh1 = fma_rn_f16x2(gw3[3], x3[3], gh1);
+                let (gb0, gb1) = cvt_f16x2_to_f32x2(gh1);
+                g_acc += gb0 + gb1;
+
+                let us1_h = usw >> 16; let us1_h2 = us1_h | (us1_h << 16);
+                let uw2 = deq_e2m1x8_prescaled_f16x2(uc[2], us1_h2);
+                let mut uh1 = mul_rn_f16x2(uw2[0], x2[0]);
+                uh1 = fma_rn_f16x2(uw2[1], x2[1], uh1);
+                uh1 = fma_rn_f16x2(uw2[2], x2[2], uh1);
+                uh1 = fma_rn_f16x2(uw2[3], x2[3], uh1);
+                let uw3 = deq_e2m1x8_prescaled_f16x2(uc[3], us1_h2);
+                uh1 = fma_rn_f16x2(uw3[0], x3[0], uh1);
+                uh1 = fma_rn_f16x2(uw3[1], x3[1], uh1);
+                uh1 = fma_rn_f16x2(uw3[2], x3[2], uh1);
+                uh1 = fma_rn_f16x2(uw3[3], x3[3], uh1);
+                let (ub0, ub1) = cvt_f16x2_to_f32x2(uh1);
+                u_acc += ub0 + ub1;
+            }
+            kb += 8;
+        }
+        *s_red.add(hw * 16 + r) = g_acc;
+        *s_red.add(128 + hw * 16 + r) = u_acc;
+        bar_sync();
+        if hw == 0 {
+            let (mut gs, mut us) = (0.0f32, 0.0f32);
+            let mut w = 0usize;
+            while w < 8 { gs += *s_red.add(w * 16 + r); us += *s_red.add(128 + w * 16 + r); w += 1; }
+            *inter_out.add(enc * (i_local as usize) + n_blk * 16 + r) = cvt_f32_to_f16(fast_silu(gs) * us);
+        }
+    } else {
+        let mut t0 = 0usize;
+        while t0 < cnt {
+            let has1 = (t0 + 1) < cnt;
+            let e0 = *active_slots.add((slot_idx as usize) * 8 + t0) as usize;
+            let e1 = if has1 { *active_slots.add((slot_idx as usize) * 8 + t0 + 1) as usize } else { e0 };
+            let x0 = x.add((e0 >> 3) * 1024);
+            let x1 = x.add((e1 >> 3) * 1024);
+            let (mut g0, mut g1, mut u0, mut u1) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+
+            let mut kb = hw;
+            while kb < 64 {
+                let k_off = kb * 16;
+                let gc = ldcs_u4(gc_base.add(kb * 64 + r * 4));
+                let gsw = *gs_base.add(kb * 16 + r);
+                let gs0_h = gsw & 0xFFFF; let gs0_h2 = gs0_h | (gs0_h << 16);
+                let gs1_h = gsw >> 16;    let gs1_h2 = gs1_h | (gs1_h << 16);
+                macro_rules! acc_2tok {
+                    ($c:expr, $sh2:expr, $off:expr, $a0:expr, $a1:expr) => {{
+                        let w = deq_e2m1x8_prescaled_f16x2($c, $sh2);
+                        $a0 += dot8_prescaled_f16_sum(w, x0.add($off));
+                        if has1 { $a1 += dot8_prescaled_f16_sum(w, x1.add($off)); }
+                    }};
+                }
+                acc_2tok!(gc[0], gs0_h2, k_off,      g0, g1);
+                acc_2tok!(gc[1], gs0_h2, k_off + 4,  g0, g1);
+                acc_2tok!(gc[2], gs1_h2, k_off + 8,  g0, g1);
+                acc_2tok!(gc[3], gs1_h2, k_off + 12, g0, g1);
+
+                let uc = ldcs_u4(uc_base.add(kb * 64 + r * 4));
+                let usw = *us_base.add(kb * 16 + r);
+                let us0_h = usw & 0xFFFF; let us0_h2 = us0_h | (us0_h << 16);
+                let us1_h = usw >> 16;    let us1_h2 = us1_h | (us1_h << 16);
+                acc_2tok!(uc[0], us0_h2, k_off,      u0, u1);
+                acc_2tok!(uc[1], us0_h2, k_off + 4,  u0, u1);
+                acc_2tok!(uc[2], us1_h2, k_off + 8,  u0, u1);
+                acc_2tok!(uc[3], us1_h2, k_off + 12, u0, u1);
+                kb += 8;
+            }
+
+            *s_red.add(hw * 16 + r) = g0;
+            *s_red.add(128 + hw * 16 + r) = u0;
+            *s_red.add(256 + hw * 16 + r) = g1;
+            *s_red.add(384 + hw * 16 + r) = u1;
+            bar_sync();
+            if hw == 0 {
+                let (mut gs0, mut us0, mut gs1, mut us1) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                let mut w = 0usize;
+                while w < 8 {
+                    gs0 += *s_red.add(w * 16 + r); us0 += *s_red.add(128 + w * 16 + r);
+                    gs1 += *s_red.add(256 + w * 16 + r); us1 += *s_red.add(384 + w * 16 + r);
+                    w += 1;
+                }
+                *inter_out.add(e0 * (i_local as usize) + n_blk * 16 + r) = cvt_f32_to_f16(fast_silu(gs0) * us0);
+                if has1 {
+                    *inter_out.add(e1 * (i_local as usize) + n_blk * 16 + r) = cvt_f32_to_f16(fast_silu(gs1) * us1);
+                }
+            }
+            if t0 + 2 < cnt { bar_sync(); }
+            t0 += 2;
         }
     }
 }

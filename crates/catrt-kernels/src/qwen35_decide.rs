@@ -145,6 +145,53 @@ pub unsafe extern "ptx-kernel" fn q35_gdn_chunk_silu_rmsnorm_f16(
         cvt_f32_to_f16(yv * inv * wv * fast_silu(zv));
 }
 
+/// Wave 5 Zero-Barrier Warp-Vectorized SiLU-Gated RMSNorm for Qwen3.5-0.8B GDN:
+/// 1 warp (32 lanes x 4 elems) per `(hv, tok)`, ZERO `bar_sync()`, ZERO SMEM, 128-bit `ldg_u4` / 64-bit `ldg_u2`+`stg_u2`!
+/// Grid: (Hv, (T + 3) / 4, 1), Block: (128, 1, 1), smem: 0 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn q35_gdn_chunk_silu_rmsnorm_v2_f16(
+    o_f32: *const f32,  // [Hv, T, 128] f32
+    z: *const u16,      // [T, z_stride_in] f16
+    norm_w: *const u16, // [128] f16 (standard weight, NOT +1!)
+    y_out: *mut u16,    // [T, Hv * 128] f16
+    t_len: i32,
+    hv_local: i32,
+    z_stride_in: i32,
+    eps: f32,
+) {
+    let hv = ctaid_x() as usize;
+    let tid = tid_x() as usize;
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    let tok = (ctaid_y() as usize) * 4 + warp;
+    if tok >= (t_len as usize) || hv >= (hv_local as usize) {
+        return;
+    }
+    let d4 = lane * 4;
+    let ov = ldg_u4(o_f32.add((hv * (t_len as usize) + tok) * 128 + d4) as *const u32);
+    let y0 = f32::from_bits(ov[0]);
+    let y1 = f32::from_bits(ov[1]);
+    let y2 = f32::from_bits(ov[2]);
+    let y3 = f32::from_bits(ov[3]);
+
+    let zv = ldg_u2(z.add(tok * (z_stride_in as usize) + hv * 128 + d4) as *const u32);
+    let wv = ldg_u2(norm_w.add(d4) as *const u32);
+
+    let ss = warp_reduce_sum(y0 * y0 + y1 * y1 + y2 * y2 + y3 * y3);
+    let inv = rsqrt_f32(ss * (1.0f32 / 128.0f32) + eps);
+
+    let (z0, z1) = cvt_f16x2_to_f32x2(zv[0]);
+    let (z2, z3) = cvt_f16x2_to_f32x2(zv[1]);
+    let (w0, w1) = cvt_f16x2_to_f32x2(wv[0]);
+    let (w2, w3) = cvt_f16x2_to_f32x2(wv[1]);
+
+    let out_p = [
+        cvt_f32x2_to_f16x2(y0 * inv * w0 * fast_silu(z0), y1 * inv * w1 * fast_silu(z1)),
+        cvt_f32x2_to_f16x2(y2 * inv * w2 * fast_silu(z2), y3 * inv * w3 * fast_silu(z3)),
+    ];
+    stg_u2(y_out.add((tok * (hv_local as usize) + hv) * 128 + d4) as *mut u32, out_p);
+}
+
 /// De-interleave `qkv [T, 5120]`, apply GemmaRMSNorm (+1) on Q & K, apply partial NeoX RoPE (`rotary_dim=64`),
 /// and write `q_out [T, 8, 256]`, `gate_out [T, 8, 256]`, `k_cache [kv_len, 2, 256]`, `v_cache [kv_len, 2, 256]`.
 /// Grid: (T, 10, 1) where `by = 0..7` -> Q+gate head, `by = 8..9` -> K+V head. Block: (256, 1, 1), smem: 1056 bytes.
@@ -685,21 +732,9 @@ pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_hmma_f16(
                 rr += 1;
             }
         }
-        bar_sync();
 
-        {
-            let r0 = qp_m + r_off; let r1 = r0 + 2;
-            let a0 = lds_f32(s_alpha + r0 * 4);
-            let a1 = lds_f32(s_alpha + r1 * 4);
-            macro_rules! scale_o {
-                ($o:expr) => {{
-                    $o[0] *= a0; $o[1] *= a0; $o[4] *= a0; $o[5] *= a0;
-                    $o[2] *= a1; $o[3] *= a1; $o[6] *= a1; $o[7] *= a1;
-                }};
-            }
-            scale_o!(o0); scale_o!(o1); scale_o!(o2); scale_o!(o3);
-        }
-
+        // All warps finished reading s_kv (K) before bar_sync() after Q@K^T; load V directly into s_kv
+        // before the single post-softmax+V bar_sync() (eliminates 1 CTA barrier per 32-KV tile!).
         let mut iv = 0u32;
         while iv < 8 {
             let idx = tid + iv * 128;
@@ -715,6 +750,19 @@ pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_hmma_f16(
             iv += 1;
         }
         bar_sync();
+
+        {
+            let r0 = qp_m + r_off; let r1 = r0 + 2;
+            let a0 = lds_f32(s_alpha + r0 * 4);
+            let a1 = lds_f32(s_alpha + r1 * 4);
+            macro_rules! scale_o {
+                ($o:expr) => {{
+                    $o[0] *= a0; $o[1] *= a0; $o[4] *= a0; $o[5] *= a0;
+                    $o[2] *= a1; $o[3] *= a1; $o[6] *= a1; $o[7] *= a1;
+                }};
+            }
+            scale_o!(o0); scale_o!(o1); scale_o!(o2); scale_o!(o3);
+        }
 
         {
             let d0_b = (hw * 64 + qp_n + group * 4) * 2;

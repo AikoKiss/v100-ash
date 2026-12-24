@@ -8,7 +8,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use catrt_cuda::{CudaContext, CudaFunc, CudaModule, CudaStream, DeviceBuf};
+use catrt_cuda::{CudaContext, CudaFunc, CudaModule, CudaStream, DeviceBuf, PinnedBuf};
 use catrt_loader::SafetensorFile;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -48,6 +48,7 @@ struct MbKernels {
     gemv_m8: CudaFunc,
     gemm_128x128: CudaFunc,
     gemm_64x64: CudaFunc,
+    gemm_32x32: CudaFunc,
     gemm_m16: CudaFunc,
 }
 
@@ -59,9 +60,11 @@ impl MbKernels {
         let flash_varlen_hmma = f("mb_flash_attn_varlen_hmma_f16")?;
         flash_varlen_hmma.set_preferred_smem_carveout(100)?;
         let gemv_m8 = f("gemv_fp16_m8")?;
-        let gemm_128x128 = f("gemm_fp16_hmma_128x128_v2")?;
+        let gemm_128x128 = f("gemm_fp16_hmma_128x128_w64x64")?;
         gemm_128x128.set_preferred_smem_carveout(100)?;
-        let gemm_64x64 = f("gemm_fp16_hmma_64x64")?;
+        let gemm_64x64 = f("gemm_fp16_hmma_64x64_v2")?;
+        gemm_64x64.set_preferred_smem_carveout(100)?;
+        let gemm_32x32 = f("gemm_fp16_hmma_32x32")?;
         let gemm_m16 = f("gemm_fp16_hmma_m16_bn16")?;
         let embed_ln = f("mb_embed_layernorm_f16")?;
         let res_ln = f("mb_residual_layernorm_f16")?;
@@ -84,6 +87,7 @@ impl MbKernels {
             gemv_m8,
             gemm_128x128,
             gemm_64x64,
+            gemm_32x32,
             gemm_m16,
         })
     }
@@ -126,20 +130,27 @@ impl MbKernels {
                 self.gemm_m16
                     .launch((gx, 1, 1), (128, 1, 1), 9216, s, &mut params)
             }
+        } else if (m <= 32 && n <= 1152) || (m <= 192 && n <= 384 && k >= 1024) {
+            let gx = ((n as u32) + 31) / 32;
+            let gy = ((m as u32) + 31) / 32;
+            unsafe {
+                self.gemm_32x32
+                    .launch((gx, gy, 1), (128, 1, 1), 10240, s, &mut params)
+            }
         } else {
             let gx128 = ((n as u32) + 127) / 128;
             let gy128 = ((m as u32) + 127) / 128;
-            if m >= 256 && gx128 * gy128 >= 64 {
+            if m >= 2048 && n >= 1024 && gx128 * gy128 >= 64 {
                 unsafe {
                     self.gemm_128x128
-                        .launch((gx128, gy128, 1), (256, 1, 1), 34816, s, &mut params)
+                        .launch((gx128, gy128, 1), (128, 1, 1), 32768, s, &mut params)
                 }
             } else {
                 let gx = ((n as u32) + 63) / 64;
                 let gy = ((m as u32) + 63) / 64;
                 unsafe {
                     self.gemm_64x64
-                        .launch((gx, gy, 1), (128, 1, 1), 20480, s, &mut params)
+                        .launch((gx, gy, 1), (128, 1, 1), 16384, s, &mut params)
                 }
             }
         }
@@ -178,6 +189,12 @@ struct MbEngine {
     head: Option<MbHeadWeights>,
     inv_freqs_global: DeviceBuf,
     inv_freqs_local: DeviceBuf,
+    // Page-locked host staging (zero pageable DMA bounce, dropped before ctx!)
+    h_tok_ids: PinnedBuf<i32>,
+    h_pos_ids: PinnedBuf<i32>,
+    h_cu_seqlens: PinnedBuf<i32>,
+    h_tile_meta: PinnedBuf<i32>,
+    h_out_f32: PinnedBuf<f32>,
     // Pre-allocated scratch buffers
     d_tok_ids: DeviceBuf,
     d_pos_ids: DeviceBuf,
@@ -299,6 +316,11 @@ impl MbEngine {
             head,
             inv_freqs_global,
             inv_freqs_local,
+            h_tok_ids: PinnedBuf::alloc(MAX_BATCH_TOKENS)?,
+            h_pos_ids: PinnedBuf::alloc(MAX_BATCH_TOKENS)?,
+            h_cu_seqlens: PinnedBuf::alloc(MAX_BATCH_SEQS + 1)?,
+            h_tile_meta: PinnedBuf::alloc(MAX_Q_TILES * 3)?,
+            h_out_f32: PinnedBuf::alloc(MAX_BATCH_SEQS * H)?,
             d_tok_ids: a(MAX_BATCH_TOKENS * 4)?,
             d_pos_ids: a(MAX_BATCH_TOKENS * 4)?,
             d_cu_seqlens: a((MAX_BATCH_SEQS + 1) * 4)?,
@@ -329,7 +351,7 @@ impl MbEngine {
         Ok(eng)
     }
 
-    fn forward_batch(&self, seqs: &[Vec<i32>]) -> Result<(Vec<f32>, usize), String> {
+    fn forward_batch(&mut self, seqs: &[Vec<i32>]) -> Result<(Vec<f32>, usize), String> {
         let batch = seqs.len();
         if batch == 0 {
             return Ok((Vec::new(), 0));
@@ -361,36 +383,42 @@ impl MbEngine {
         let max_slen = seqs.iter().map(|s| s.len()).max().unwrap_or(0);
         let use_hmma_attn = max_slen >= 16;
         let q_step = if use_hmma_attn { 16i32 } else { 4i32 };
-        let mut flat_ids = Vec::with_capacity(total_toks);
-        let mut flat_pos = Vec::with_capacity(total_toks);
-        let mut cu = Vec::with_capacity(batch + 1);
-        let mut tile_meta = Vec::new();
-        cu.push(0i32);
-        for s in seqs {
-            let start = flat_ids.len() as i32;
-            let slen = s.len() as i32;
-            flat_ids.extend_from_slice(s);
-            for p in 0..slen {
-                flat_pos.push(p);
+        let mut flat_len = 0usize;
+        let mut tm_len = 0usize;
+        {
+            let h_ids = self.h_tok_ids.as_mut_slice();
+            let h_pos = self.h_pos_ids.as_mut_slice();
+            let h_cu = self.h_cu_seqlens.as_mut_slice();
+            let h_tm = self.h_tile_meta.as_mut_slice();
+            h_cu[0] = 0;
+            for (bi, s) in seqs.iter().enumerate() {
+                let start = flat_len as i32;
+                let slen = s.len() as i32;
+                h_ids[flat_len..flat_len + s.len()].copy_from_slice(s);
+                for p in 0..s.len() {
+                    h_pos[flat_len + p] = p as i32;
+                }
+                flat_len += s.len();
+                let mut q = 0i32;
+                while q < slen {
+                    h_tm[tm_len] = start;
+                    h_tm[tm_len + 1] = slen;
+                    h_tm[tm_len + 2] = q;
+                    tm_len += 3;
+                    q += q_step;
+                }
+                h_cu[bi + 1] = start + slen;
             }
-            let mut q = 0i32;
-            while q < slen {
-                tile_meta.push(start);
-                tile_meta.push(slen);
-                tile_meta.push(q);
-                q += q_step;
-            }
-            cu.push(start + slen);
         }
-        let num_tiles = (tile_meta.len() / 3) as i32;
+        let num_tiles = (tm_len / 3) as i32;
         let t_len = total_toks as i32;
 
         self.ctx.bind()?;
         let s = &self.stream;
-        self.d_tok_ids.copy_from_host_async(&flat_ids, s)?;
-        self.d_pos_ids.copy_from_host_async(&flat_pos, s)?;
-        self.d_cu_seqlens.copy_from_host_async(&cu, s)?;
-        self.d_tile_meta.copy_from_host_async(&tile_meta, s)?;
+        self.d_tok_ids.copy_from_host_async(&self.h_tok_ids.as_slice()[..total_toks], s)?;
+        self.d_pos_ids.copy_from_host_async(&self.h_pos_ids.as_slice()[..total_toks], s)?;
+        self.d_cu_seqlens.copy_from_host_async(&self.h_cu_seqlens.as_slice()[..batch + 1], s)?;
+        self.d_tile_meta.copy_from_host_async(&self.h_tile_meta.as_slice()[..tm_len], s)?;
 
         // 1. Embeddings + embeddings.norm (layer 0 skips attn_norm, bounds-checked against vocab_size!)
         {
@@ -465,7 +493,7 @@ impl MbEngine {
                 ];
                 unsafe {
                     k.rope_qkv
-                        .launch((t_len as u32, 1, 1), (384, 1, 1), 1536, s, &mut params)?;
+                        .launch((t_len as u32, 1, 1), (384, 1, 1), 0, s, &mut params)?;
                 }
             }
 
@@ -583,10 +611,10 @@ impl MbEngine {
                     k.mean_pool
                         .launch((batch as u32, 1, 1), (192, 1, 1), 0, s, &mut params)?;
                 }
-                let mut out = vec![0.0f32; batch * H];
-                self.d_out_f32.copy_to_host_async(&mut out, s)?;
+                let n_out = batch * H;
+                self.d_out_f32.copy_to_host_async(&mut self.h_out_f32.as_mut_slice()[..n_out], s)?;
                 s.sync()?;
-                Ok((out, total_toks))
+                Ok((self.h_out_f32.as_slice()[..n_out].to_vec(), total_toks))
             }
             Mode::Rerank => {
                 let hw = self.head.as_ref().unwrap();
@@ -629,10 +657,9 @@ impl MbEngine {
                             .launch((batch as u32, 1, 1), (192, 1, 1), 64, s, &mut params)?;
                     }
                 }
-                let mut out = vec![0.0f32; batch];
-                self.d_out_f32.copy_to_host_async(&mut out, s)?;
+                self.d_out_f32.copy_to_host_async(&mut self.h_out_f32.as_mut_slice()[..batch], s)?;
                 s.sync()?;
-                Ok((out, total_toks))
+                Ok((self.h_out_f32.as_slice()[..batch].to_vec(), total_toks))
             }
         }
     }
@@ -874,7 +901,7 @@ async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<EmbedReq>) 
             ParsedEmbedInput::TokenSeqs(s) => s,
         };
         let b = seqs.len();
-        let eng = st2.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let mut eng = st2.engine.lock().unwrap_or_else(|e| e.into_inner());
         let (vecs, total_toks) = eng.forward_batch(&seqs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         Ok((vecs, total_toks, b))
     })
@@ -980,7 +1007,7 @@ async fn rerank(State(st): State<Arc<AppState>>, Json(req): Json<RerankReq>) -> 
     let res = tokio::task::spawn_blocking(move || -> Result<(Vec<f32>, usize), (StatusCode, String)> {
         let seqs = encode_pairs_batch(&st2.tokenizer, &pairs, st2.cls_id, st2.sep_id)
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        let eng = st2.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let mut eng = st2.engine.lock().unwrap_or_else(|e| e.into_inner());
         eng.forward_batch(&seqs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
     })
     .await;
@@ -1074,7 +1101,7 @@ async fn score(State(st): State<Arc<AppState>>, Json(req): Json<ScoreReq>) -> Re
     let res = tokio::task::spawn_blocking(move || -> Result<(Vec<f32>, usize), (StatusCode, String)> {
         let seqs = encode_pairs_batch(&st2.tokenizer, &pairs, st2.cls_id, st2.sep_id)
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        let eng = st2.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let mut eng = st2.engine.lock().unwrap_or_else(|e| e.into_inner());
         eng.forward_batch(&seqs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
     })
     .await;
@@ -1194,5 +1221,5 @@ async fn main() {
     let addr = format!("{host}:{port}");
     eprintln!("[catrt-modernbert] listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
-    axum::serve(listener, app).await.expect("serve");
+    axum::serve(listener, app).tcp_nodelay(true).await.expect("serve");
 }

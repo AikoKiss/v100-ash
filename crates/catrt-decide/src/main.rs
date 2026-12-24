@@ -12,7 +12,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use catrt_cuda::{CudaContext, CudaFunc, CudaModule, CudaStream, DeviceBuf};
+use catrt_cuda::{CudaContext, CudaFunc, CudaModule, CudaStream, DeviceBuf, PinnedBuf};
 use catrt_loader::{bf16_bytes_to_f16_vec, SafetensorFile};
 use render::{build_response, DecideTokenizer, RenderError};
 use serde_json::{json, Value};
@@ -55,6 +55,7 @@ struct DecideKernels {
     classify: CudaFunc,
     gemv_m8: CudaFunc,
     gemm_m16: CudaFunc,
+    gemm_32x32: CudaFunc,
     gemm_64x64: CudaFunc,
     gemm_64x64_splitk: CudaFunc,
     splitk_reduce: CudaFunc,
@@ -65,21 +66,25 @@ impl DecideKernels {
     fn load(cubin_path: &str) -> Result<Self, String> {
         let m = CudaModule::load_file(cubin_path)?;
         let f = |n: &str| m.get_function(n);
-        let gdn_prep_ap = f("gdn_chunk_prep_ap_sm70_f16")?;
-        let gdn_recurrent = f("gdn_chunk_recurrent_sm70_f32")?;
-        gdn_recurrent.set_max_dynamic_smem(65152)?;
+        let gdn_prep_ap = f("gdn_chunk_prep_ap_sm70_v2_f16")?;
+        gdn_prep_ap.set_preferred_smem_carveout(100)?;
+        let gdn_recurrent = f("gdn_chunk_recurrent_sm70_v2_f32")?;
+        gdn_recurrent.set_max_dynamic_smem(61056)?;
         let gemv_m8 = f("gemv_fp16_m8")?;
         let gemm_m16 = f("gemm_fp16_hmma_m16_bn16")?;
-        let gemm_64x64 = f("gemm_fp16_hmma_64x64")?;
-        let gemm_64x64_splitk = f("gemm_fp16_hmma_64x64_splitk")?;
+        let gemm_32x32 = f("gemm_fp16_hmma_32x32")?;
+        let gemm_64x64 = f("gemm_fp16_hmma_64x64_v2")?;
+        gemm_64x64.set_preferred_smem_carveout(100)?;
+        let gemm_64x64_splitk = f("gemm_fp16_hmma_64x64_splitk_v2")?;
+        gemm_64x64_splitk.set_preferred_smem_carveout(100)?;
         let splitk_reduce = f("splitk_reduce_f32_to_f16")?;
-        let gemm_128x128 = f("gemm_fp16_hmma_128x128_v2")?;
+        let gemm_128x128 = f("gemm_fp16_hmma_128x128_w64x64")?;
         gemm_128x128.set_preferred_smem_carveout(100)?;
         let embed_lookup = f("q35_embed_lookup_f16")?;
         let res_gemma_norm = f("q35_residual_gemma_rmsnorm_f16")?;
-        let gdn_prep_qkv = f("gdn_chunk_prep_qkv_gate_f16")?;
+        let gdn_prep_qkv = f("gdn_chunk_prep_qkv_gate_v2_f16")?;
         let gdn_upd_conv = f("gdn_update_conv_state_f16")?;
-        let gdn_silu_norm = f("q35_gdn_chunk_silu_rmsnorm_f16")?;
+        let gdn_silu_norm = f("q35_gdn_chunk_silu_rmsnorm_v2_f16")?;
         let qk_norm_rope = f("q35_qk_norm_partial_rope_f16")?;
         let causal_attn_gated = f("q35_causal_flash_attn_gated_f16")?;
         let causal_attn_gated_hmma = f("q35_causal_flash_attn_gated_hmma_f16")?;
@@ -104,6 +109,7 @@ impl DecideKernels {
             classify,
             gemv_m8,
             gemm_m16,
+            gemm_32x32,
             gemm_64x64,
             gemm_64x64_splitk,
             splitk_reduce,
@@ -155,6 +161,20 @@ impl DecideKernels {
             let gx = ((n as u32) + 15) / 16;
             return unsafe { self.gemm_m16.launch((gx, 1, 1), (128, 1, 1), 9216, s, &mut params) };
         }
+        if m <= 32 {
+            let mut params = [
+                &mut pa as *mut _ as *mut c_void,
+                &mut pb as *mut _ as *mut c_void,
+                &mut pc as *mut _ as *mut c_void,
+                &mut ppeer as *mut _ as *mut c_void,
+                &mut pm as *mut _ as *mut c_void,
+                &mut pn as *mut _ as *mut c_void,
+                &mut pk as *mut _ as *mut c_void,
+            ];
+            let gx = ((n as u32) + 31) / 32;
+            let gy = ((m as u32) + 31) / 32;
+            return unsafe { self.gemm_32x32.launch((gx, gy, 1), (128, 1, 1), 10240, s, &mut params) };
+        }
         let gx64 = ((n as u32) + 63) / 64;
         let gy64 = ((m as u32) + 63) / 64;
         if m <= 64 && splitk_buf != 0 && (k & 127) == 0 && gx64 * gy64 < 40 {
@@ -169,7 +189,7 @@ impl DecideKernels {
                 &mut pk as *mut _ as *mut c_void,
                 &mut ks as *mut _ as *mut c_void,
             ];
-            unsafe { self.gemm_64x64_splitk.launch((gx64, gy64, 4), (128, 1, 1), 20480, s, &mut p1)?; }
+            unsafe { self.gemm_64x64_splitk.launch((gx64, gy64, 4), (128, 1, 1), 16384, s, &mut p1)?; }
             let mut ppart2 = splitk_buf;
             let mut p2 = [
                 &mut ppart2 as *mut _ as *mut c_void,
@@ -191,12 +211,12 @@ impl DecideKernels {
             &mut pn as *mut _ as *mut c_void,
             &mut pk as *mut _ as *mut c_void,
         ];
-        if m <= 256 || n < 1024 {
-            unsafe { self.gemm_64x64.launch((gx64, gy64, 1), (128, 1, 1), 20480, s, &mut params) }
-        } else {
+        if (m >= 256 && n >= 2048) || (m >= 512 && n >= 1024) {
             let gx = ((n as u32) + 127) / 128;
             let gy = ((m as u32) + 127) / 128;
-            unsafe { self.gemm_128x128.launch((gx, gy, 1), (256, 1, 1), 34816, s, &mut params) }
+            unsafe { self.gemm_128x128.launch((gx, gy, 1), (128, 1, 1), 32768, s, &mut params) }
+        } else {
+            unsafe { self.gemm_64x64.launch((gx64, gy64, 1), (128, 1, 1), 16384, s, &mut params) }
         }
     }
 }
@@ -239,12 +259,16 @@ struct DecideEngine {
     final_norm_w: DeviceBuf,
     inv_freqs: DeviceBuf,  // [32] f32
     layers: Vec<LayerWeights>,
-    // Per-request state (statically pre-allocated once at startup: zero runtime reallocations!)
-    gdn_conv_states: Vec<DeviceBuf>, // 18 x [6144, 3] f16
-    gdn_ssm_states: Vec<DeviceBuf>,  // 18 x [16, 128, 128] f32
+    // Per-request state (contiguous slabs: 2 memsets instead of 36 per request!)
+    gdn_conv_states_slab: DeviceBuf, // gdn_count x [6144, 3] f16
+    gdn_ssm_states_slab: DeviceBuf,  // gdn_count x [16, 128, 128] f32
     kv_cap: usize,
     k_caches: Vec<DeviceBuf>, // 6 x [kv_cap, 512] f16
     v_caches: Vec<DeviceBuf>, // 6 x [kv_cap, 512] f16
+    // Page-locked host staging (zero pageable DMA bounce!)
+    h_tok_ids: PinnedBuf<i32>,
+    h_slot_pos: PinnedBuf<i32>,
+    h_logits: PinnedBuf<f32>,
     // Chunk scratch
     d_tok_ids: DeviceBuf,
     d_h: DeviceBuf,
@@ -413,12 +437,8 @@ impl DecideEngine {
         }
 
         let a = |bytes: usize| DeviceBuf::alloc(bytes);
-        let mut gdn_conv_states = Vec::with_capacity(gdn_count);
-        let mut gdn_ssm_states = Vec::with_capacity(gdn_count);
-        for _ in 0..gdn_count {
-            gdn_conv_states.push(DeviceBuf::alloc_zeroed(GDN_QKV_CH * 3 * 2, &stream)?);
-            gdn_ssm_states.push(DeviceBuf::alloc_zeroed(GDN_HV * GDN_D * GDN_D * 4, &stream)?);
-        }
+        let gdn_conv_states_slab = DeviceBuf::alloc_zeroed(gdn_count * GDN_QKV_CH * 3 * 2, &stream)?;
+        let gdn_ssm_states_slab = DeviceBuf::alloc_zeroed(gdn_count * GDN_HV * GDN_D * GDN_D * 4, &stream)?;
         let mut k_caches = Vec::with_capacity(attn_count);
         let mut v_caches = Vec::with_capacity(attn_count);
         for _ in 0..attn_count {
@@ -438,11 +458,14 @@ impl DecideEngine {
             final_norm_w,
             inv_freqs,
             layers,
-            gdn_conv_states,
-            gdn_ssm_states,
+            gdn_conv_states_slab,
+            gdn_ssm_states_slab,
             kv_cap,
             k_caches,
             v_caches,
+            h_tok_ids: PinnedBuf::alloc(MAX_CHUNK)?,
+            h_slot_pos: PinnedBuf::alloc(MAX_Q_SLOTS)?,
+            h_logits: PinnedBuf::alloc(MAX_Q_SLOTS * num_cls)?,
             d_tok_ids: a(MAX_CHUNK * 4)?,
             d_h: a(MAX_CHUNK * H * 2)?,
             d_norm: a(MAX_CHUNK * H * 2)?,
@@ -497,13 +520,9 @@ impl DecideEngine {
         let k = &self.kernels;
         let sk = self.d_splitk.ptr;
 
-        // Reset GDN states for this independent request
-        for st in &self.gdn_conv_states {
-            st.zero_async(s)?;
-        }
-        for st in &self.gdn_ssm_states {
-            st.zero_async(s)?;
-        }
+        // Reset all GDN states in 2 async slab memsets (instead of 36!)
+        self.gdn_conv_states_slab.zero_async(s)?;
+        self.gdn_ssm_states_slab.zero_async(s)?;
 
         let mut out_rows = vec![vec![0.0f32; self.num_cls]; slots.len()];
         let mut start = 0usize;
@@ -513,7 +532,8 @@ impl DecideEngine {
             let t_len = chunk.len() as i32;
             let sp = start as i32;
 
-            self.d_tok_ids.copy_from_host_async(chunk, s)?;
+            self.h_tok_ids.as_mut_slice()[..chunk.len()].copy_from_slice(chunk);
+            self.d_tok_ids.copy_from_host_async(&self.h_tok_ids.as_slice()[..chunk.len()], s)?;
 
             // Embed lookup (128-bit vectorized, bounds-checked against vocab_size!)
             {
@@ -556,13 +576,13 @@ impl DecideEngine {
                 match &lw.attn {
                     LayerAttn::Gdn { in_proj_w, conv_w, a_log, dt_bias, norm_w, out_proj_w, gdn_idx } => {
                         k.linear(s, self.d_norm.ptr, in_proj_w.ptr, self.d_gdn_in.ptr, sk, t_len, GDN_IN_STRIDE as i32, H as i32)?;
-                        let cs = &self.gdn_conv_states[*gdn_idx];
-                        let ss = &self.gdn_ssm_states[*gdn_idx];
-                        // 1. Causal conv1d + SiLU + L2 norm + g/beta
+                        let cs_ptr = self.gdn_conv_states_slab.ptr + (*gdn_idx * GDN_QKV_CH * 3 * 2) as u64;
+                        let ss_ptr = self.gdn_ssm_states_slab.ptr + (*gdn_idx * GDN_HV * GDN_D * GDN_D * 4) as u64;
+                        // 1. Causal conv1d + SiLU + L2 norm + g/beta (v2: 0-barrier, 0-SMEM, 8 tok/warp!)
                         {
                             let mut qi = self.d_gdn_in.ptr;
                             let mut cw = conv_w.ptr;
-                            let mut csr = cs.ptr;
+                            let mut csr = cs_ptr;
                             let mut al = a_log.ptr;
                             let mut db = dt_bias.ptr;
                             let mut qn = self.d_q_norm.ptr;
@@ -588,14 +608,14 @@ impl DecideEngine {
                                 &mut ao as *mut _ as *mut c_void, &mut bo as *mut _ as *mut c_void,
                                 &mut ep as *mut _ as *mut c_void,
                             ];
-                            let gx = ((t_len as u32) + 3) / 4;
+                            let gx = ((t_len as u32) + 31) / 32;
                             let gy = (GDN_HK * 2 + GDN_HV) as u32;
-                            unsafe { k.gdn_prep_qkv.launch((gx, gy, 1), (128, 1, 1), 32, s, &mut params)?; }
+                            unsafe { k.gdn_prep_qkv.launch((gx, gy, 1), (128, 1, 1), 0, s, &mut params)?; }
                         }
                         // 2. Update conv state
                         {
                             let mut qi = self.d_gdn_in.ptr;
-                            let mut csio = cs.ptr;
+                            let mut csio = cs_ptr;
                             let mut tl = t_len;
                             let mut ch = GDN_QKV_CH as i32;
                             let mut ist = GDN_IN_STRIDE as i32;
@@ -606,7 +626,7 @@ impl DecideEngine {
                             ];
                             unsafe { k.gdn_upd_conv.launch((((GDN_QKV_CH as u32) + 255) / 256, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
                         }
-                        // 3. WY chunk-64 prep A/P
+                        // 3. WY chunk-64 prep A/P (v2: XOR-swizzled 0 bank conflicts, 33280 B SMEM!)
                         {
                             let mut qn = self.d_q_norm.ptr;
                             let mut kn = self.d_k_norm.ptr;
@@ -625,9 +645,9 @@ impl DecideEngine {
                                 &mut hv as *mut _ as *mut c_void,
                             ];
                             let nc = ((t_len as u32) + 63) / 64;
-                            unsafe { k.gdn_prep_ap.launch((nc, GDN_HV as u32, 1), (256, 1, 1), 35328, s, &mut params)?; }
+                            unsafe { k.gdn_prep_ap.launch((nc, GDN_HK as u32, 1), (256, 1, 1), 33280, s, &mut params)?; }
                         }
-                        // 4. WY chunk-64 recurrence (padded zero-bank-conflict SMEM = 65152 B!)
+                        // 4. WY chunk-64 recurrence (v2: XOR-swizzled 0 bank conflicts, 61056 B SMEM!)
                         {
                             let mut qn = self.d_q_norm.ptr;
                             let mut kn = self.d_k_norm.ptr;
@@ -635,7 +655,7 @@ impl DecideEngine {
                             let mut ab = self.d_a_bar.ptr;
                             let mut pm = self.d_p_mat.ptr;
                             let mut gb = self.d_g_buf.ptr;
-                            let mut ssm = ss.ptr;
+                            let mut ssm = ss_ptr;
                             let mut of = self.d_o_f32.ptr;
                             let mut tl = t_len;
                             let mut hk = GDN_HK as i32;
@@ -648,9 +668,9 @@ impl DecideEngine {
                                 &mut tl as *mut _ as *mut c_void, &mut hk as *mut _ as *mut c_void,
                                 &mut hv as *mut _ as *mut c_void,
                             ];
-                            unsafe { k.gdn_recurrent.launch(((GDN_HV * 4) as u32, 1, 1), (256, 1, 1), 65152, s, &mut params)?; }
+                            unsafe { k.gdn_recurrent.launch(((GDN_HV * 4) as u32, 1, 1), (256, 1, 1), 61056, s, &mut params)?; }
                         }
-                        // 5. RMSNormGated with **SiLU(z)**!
+                        // 5. RMSNormGated with **SiLU(z)** (v2: 0-barrier, 0-SMEM, 128-bit!)
                         {
                             let mut of = self.d_o_f32.ptr;
                             let mut zp = self.d_gdn_in.ptr + (GDN_QKV_CH * 2) as u64;
@@ -666,7 +686,8 @@ impl DecideEngine {
                                 &mut tl as *mut _ as *mut c_void, &mut hv as *mut _ as *mut c_void,
                                 &mut zs as *mut _ as *mut c_void, &mut ep as *mut _ as *mut c_void,
                             ];
-                            unsafe { k.gdn_silu_norm.launch((GDN_HV as u32, t_len as u32, 1), (128, 1, 1), 16, s, &mut params)?; }
+                            let gy = ((t_len as u32) + 3) / 4;
+                            unsafe { k.gdn_silu_norm.launch((GDN_HV as u32, gy, 1), (128, 1, 1), 0, s, &mut params)?; }
                         }
                         // 6. out_proj -> d_delta
                         k.linear(s, self.d_gdn_y.ptr, out_proj_w.ptr, self.d_delta.ptr, sk, t_len, H as i32, GDN_Z_CH as i32)?;
@@ -771,7 +792,8 @@ impl DecideEngine {
                     let take = (local_pos.len() - off).min(MAX_Q_SLOTS);
                     let nq = take as i32;
                     let nc = self.num_cls as i32;
-                    self.d_slot_pos.copy_from_host_async(&local_pos[off..off + take], s)?;
+                    self.h_slot_pos.as_mut_slice()[..take].copy_from_slice(&local_pos[off..off + take]);
+                    self.d_slot_pos.copy_from_host_async(&self.h_slot_pos.as_slice()[..take], s)?;
                     {
                         let mut hp = self.d_h.ptr;
                         let mut dp = self.d_delta.ptr;
@@ -803,9 +825,10 @@ impl DecideEngine {
                         let gx = ((nc as u32) + 7) / 8;
                         unsafe { k.classify.launch((gx, nq as u32, 1), (256, 1, 1), 0, s, &mut params)?; }
                     }
-                    let mut flat = vec![0.0f32; take * self.num_cls];
-                    self.d_logits.copy_to_host_async(&mut flat, s)?;
+                    let n_flt = take * self.num_cls;
+                    self.d_logits.copy_to_host_async(&mut self.h_logits.as_mut_slice()[..n_flt], s)?;
                     s.sync()?;
+                    let flat = self.h_logits.as_slice();
                     for j in 0..take {
                         let qi = local_q_idx[off + j];
                         out_rows[qi].copy_from_slice(&flat[j * self.num_cls..(j + 1) * self.num_cls]);
@@ -1036,5 +1059,5 @@ async fn main() {
     let addr = format!("{host}:{port}");
     eprintln!("[catrt-decide] listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
-    axum::serve(listener, app).await.expect("serve");
+    axum::serve(listener, app).tcp_nodelay(true).await.expect("serve");
 }

@@ -296,44 +296,6 @@ fn upload_slot_bt(
     Ok(())
 }
 
-#[inline]
-/// Zero-sync dynamic metadata upload for slot 0 during DFlash2 loop.
-/// Static `q_to_seq`, `qsl`, `qsa_block_table`, and `lm_row_*` are uploaded once on session entry!
-fn upload_slot0_dynamic(
-    r: &RankState,
-    tokens: &[i32],
-    start_pos: i32,
-    prev_ctx: [i32; 2],
-    bt: &[i32; 32],
-) -> Result<(), String> {
-    let m = tokens.len();
-    debug_assert!(m <= 8);
-    let mut pos_arr = [0i32; 8];
-    let mut slots = [0i64; 8];
-    let mut cslots = [0i64; 8];
-    let mut ng_arr = [0i32; 8];
-    for i in 0..m {
-        let p = start_pos + (i as i32);
-        pos_arr[i] = p;
-        let bidx = (p as usize) / QSA_BLOCK_SIZE;
-        let boff = (p as usize) % QSA_BLOCK_SIZE;
-        slots[i] = (bt[bidx] as i64) * (QSA_BLOCK_SIZE as i64) + (boff as i64);
-        cslots[i] = if (p & 3) == 3 {
-            (bt[bidx] as i64) * ((QSA_BLOCK_SIZE / 4) as i64) + ((boff >> 2) as i64)
-        } else {
-            -1
-        };
-        ng_arr[i] = (p + 1) >> 2;
-    }
-    r.scratch.tok_ids.copy_from_host_async(tokens, &r.stream)?;
-    r.scratch.positions.copy_from_host_async(&pos_arr[..m], &r.stream)?;
-    r.scratch.slot_map.copy_from_host_async(&slots[..m], &r.stream)?;
-    r.scratch.comp_slot_map.copy_from_host_async(&cslots[..m], &r.stream)?;
-    r.scratch.ngram_ctx.copy_from_host_async(&prev_ctx, &r.stream)?;
-    r.scratch.qsa_num_groups.copy_from_host_async(&ng_arr[..m], &r.stream)?;
-    Ok(())
-}
-
 fn filter_delta_for_temp(temp: f32) -> f32 {
     (12.0 * temp).clamp(0.5, 24.0)
 }
@@ -486,11 +448,14 @@ fn handle_prompt_logprobs_req(eng: &mut Tp2Engine, req: GenRequest) {
 
 #[derive(Clone, Copy)]
 enum SpecCmd {
-    Draft { bonus: i32, pos: i32 },
-    Verify { toks: [i32; 8], len: usize, pos: i32, prev_ctx: [i32; 2], compute_logits: bool },
-    ReadFilter { n_rows: usize },
+    /// Zero-bubble single-sync round: optional CommitPush(prev) -> Draft(cur) -> GPU-copy drafts -> Verify(cur)!
+    StepRound {
+        commit: Option<(usize, usize)>, // (prev_matched, prev_n_acc)
+        compute_logits: bool,
+        spec_filter: bool,
+    },
     ReadFullLogits { nb: usize },
-    CommitPush { matched: usize, pos: i32, n_acc: usize },
+    CommitOnly { matched: usize, pos: i32, n_acc: usize },
     Stop,
 }
 
@@ -565,6 +530,7 @@ fn run_dflash_session(
 
     let r0 = &mut eng.r0;
     let r1 = &mut eng.r1;
+    let hm_ref = eng.host_meta.as_ref().unwrap();
     let (d0r, d1r) = if slot == 0 { (&sg.d0_s0, &sg.d1_s0) } else { (&sg.d0_s1, &sg.d1_s1) };
     let (va0r, va1r, vl0r, vl1r) = if is_sparse_session {
         (&sg.vs_arg0, &sg.vs_arg1, &sg.vs_log0, &sg.vs_log1)
@@ -604,77 +570,51 @@ fn run_dflash_session(
                 let action = *cmd_ref.lock().unwrap();
                 match action {
                     SpecCmd::Stop => break,
-                    SpecCmd::Draft { bonus, pos } => {
+                    SpecCmd::StepRound { commit, compute_logits, spec_filter } => {
                         let res = (|| -> Result<(), String> {
-                            let mut q_toks = [DF_MASK_TOKEN_ID; 8];
-                            q_toks[0] = bonus;
-                            df1.scratch.q_tok_ids.copy_from_host_async(&q_toks[..m_ver as usize], &r1.stream)?;
-                            df1.scratch.anchor_id.copy_from_host_async(&[bonus], &r1.stream)?;
-                            df1.scratch.q_pos0_dev.copy_from_host_async(&[pos], &r1.stream)?;
+                            let sm = hm_ref.small_i32.as_slice();
+                            let n_rows = m_ver as usize;
+                            if let Some((prev_matched, prev_n_acc)) = commit {
+                                r1.commit_spec_state(slot, prev_matched)?;
+                                df1.scratch.ctx_pos.copy_from_host_async(&sm[296..296 + prev_n_acc], &r1.stream)?;
+                                catrt_model::dflash::enqueue_push_context_kv(&r1.kernels, &r1.stream, df1, kv1, 0, 0, prev_n_acc as i32)?;
+                            }
+                            df1.scratch.q_tok_ids.copy_from_host_async(&sm[304..304 + n_rows], &r1.stream)?;
+                            df1.scratch.anchor_id.copy_from_host_async(&sm[304..305], &r1.stream)?;
+                            df1.scratch.q_pos0_dev.copy_from_host_async(&sm[316..317], &r1.stream)?;
+                            r1.scratch.positions.copy_from_host_async(&hm_ref.positions.as_slice()[..n_rows], &r1.stream)?;
+                            r1.scratch.slot_map.copy_from_host_async(&hm_ref.slot_map.as_slice()[..n_rows], &r1.stream)?;
+                            r1.scratch.comp_slot_map.copy_from_host_async(&hm_ref.comp_slot_map.as_slice()[..n_rows], &r1.stream)?;
+                            r1.scratch.ngram_ctx.copy_from_host_async(&sm[20..22], &r1.stream)?;
+                            r1.scratch.qsa_num_groups.copy_from_host_async(&hm_ref.qsa_ng.as_slice()[..n_rows], &r1.stream)?;
                             d1r.launch(&r1.stream)?;
-                            r1.stream.sync()
-                        })();
-                        if let Err(e) = res {
-                            *r1_err_ref.lock().unwrap() = Some(e);
-                        }
-                        bd_ref.wait();
-                    }
-                    SpecCmd::Verify { toks, len, pos, prev_ctx, compute_logits } => {
-                        let res = (|| -> Result<(), String> {
-                            upload_slot0_dynamic(r1, &toks[..len], pos, prev_ctx, &bt_const)?;
+                            {
+                                let mut aid = df1.scratch.anchor_id.ptr;
+                                let mut did = df1.scratch.draft_ids.ptr;
+                                let mut vto = r1.scratch.tok_ids.ptr;
+                                let mut doff = 0i32;
+                                let mut ks = k_steps as i32;
+                                let mut p = [
+                                    &mut aid as *mut _ as *mut c_void, &mut did as *mut _ as *mut c_void,
+                                    &mut vto as *mut _ as *mut c_void, &mut doff as *mut _ as *mut c_void,
+                                    &mut ks as *mut _ as *mut c_void,
+                                ];
+                                unsafe { r1.kernels.dflash_draft_to_verify_toks_i32.launch((1, 1, 1), (32, 1, 1), 0, &r1.stream, &mut p)?; }
+                            }
                             let gr = if compute_logits { vl1r } else { va1r };
                             gr.launch(&r1.stream)?;
-                            if compute_logits {
-                                let d = catrt_cuda::driver()?;
-                                unsafe {
-                                    catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r1.lm_se_host.host_ptr as *mut c_void, r1.scratch.lm_loc_sumexp.ptr, len * 4, r1.stream.raw), "v1 se")?;
-                                    catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r1.lm_cnt_host.host_ptr as *mut c_void, r1.scratch.lm_cand_counts.ptr, len * 4, r1.stream.raw), "v1 cnt")?;
-                                }
-                                r1.stream.sync()?;
-                                let mut g = r1_filt_ref.lock().unwrap();
-                                g.0[..len].copy_from_slice(&r1.lm_se_host.as_slice()[..len]);
-                                g.1[..len].copy_from_slice(&r1.lm_cnt_host.as_slice()[..len]);
-                                Ok(())
-                            } else {
-                                r1.stream.sync()
+                            if spec_filter {
+                                r1.enqueue_spec_filter_dtoh(n_rows, false)?;
                             }
-                        })();
-                        if let Err(e) = res {
-                            *r1_err_ref.lock().unwrap() = Some(e);
-                        }
-                        bd_ref.wait();
-                    }
-                    SpecCmd::ReadFilter { n_rows } => {
-                        let res = (|| -> Result<(), String> {
-                            let d = catrt_cuda::driver()?;
-                            let cnt1 = r1_filt_ref.lock().unwrap().1;
-                            let max_c = catrt_model::engine::LM_FILTER_MAX_CANDS;
-                            for row in 0..n_rows {
-                                let c = cnt1[row] as usize;
-                                if c > 0 && c <= max_c {
-                                    let off = (row * max_c * 4) as u64;
-                                    unsafe {
-                                        catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r1.lm_cids_host.host_ptr.add(row * max_c) as *mut c_void, r1.scratch.lm_cand_ids.ptr + off, c * 4, r1.stream.raw), "df cids1")?;
-                                        catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r1.lm_cvals_host.host_ptr.add(row * max_c) as *mut c_void, r1.scratch.lm_cand_vals.ptr + off, c * 4, r1.stream.raw), "df cvals1")?;
-                                    }
-                                }
-                            }
+                            r1.scratch.peer_flag.zero_async(&r1.stream)?;
                             r1.stream.sync()?;
-                            let mut rows = Vec::with_capacity(n_rows);
-                            let ci = r1.lm_cids_host.as_slice();
-                            let cv = r1.lm_cvals_host.as_slice();
-                            for row in 0..n_rows {
-                                let c = cnt1[row] as usize;
-                                if c > 0 && c <= max_c {
-                                    let base = row * max_c;
-                                    let mut v = Vec::with_capacity(c);
-                                    for j in 0..c { v.push((ci[base + j], cv[base + j])); }
-                                    rows.push(v);
-                                } else {
-                                    rows.push(Vec::new());
-                                }
+                            if spec_filter {
+                                let (_gm1, se1, cnt1, rows1) = r1.finish_spec_filter_rows(n_rows, false)?;
+                                let mut g = r1_filt_ref.lock().unwrap();
+                                g.0 = se1;
+                                g.1 = cnt1;
+                                g.2 = rows1;
                             }
-                            r1_filt_ref.lock().unwrap().2 = rows;
                             Ok(())
                         })();
                         if let Err(e) = res {
@@ -693,7 +633,7 @@ fn run_dflash_session(
                         }
                         bd_ref.wait();
                     }
-                    SpecCmd::CommitPush { matched, pos, n_acc } => {
+                    SpecCmd::CommitOnly { matched, pos, n_acc } => {
                         let res = (|| -> Result<(), String> {
                             let mut cpos = [0i32; 8];
                             for j in 0..n_acc { cpos[j] = pos + (j as i32); }
@@ -714,8 +654,7 @@ fn run_dflash_session(
 
         let main_res: Result<Option<&'static str>, String> = (|| {
             r0.ctx.bind()?;
-            let df0 = r0.dflash.as_ref().unwrap();
-            let kv0 = df0.scratch.kv_ptr_for_slot(slot);
+            let kv0 = r0.dflash.as_ref().unwrap().scratch.kv_ptr_for_slot(slot);
             let is_greedy = seq.req.params.is_greedy_fast();
             let has_pen = seq.req.params.has_penalties();
             let can_gpu_filter = !is_greedy
@@ -723,6 +662,28 @@ fn run_dflash_session(
                 && seq.req.params.logprobs.is_none()
                 && seq.req.params.temperature > 0.0;
             let mut done_reason: Option<&'static str> = None;
+            let mut pending_commit: Option<(usize, i32, usize)> = None;
+
+            let flush_commit = |r0: &RankState, pc: &mut Option<(usize, i32, usize)>| -> Result<(), String> {
+                if let Some((matched, pos, n_acc)) = pc.take() {
+                    let df0 = r0.dflash.as_ref().unwrap();
+                    *cmd_ref.lock().unwrap() = SpecCmd::CommitOnly { matched, pos, n_acc };
+                    bs_ref.wait();
+                    let r0_c_res = (|| -> Result<(), String> {
+                        let mut cpos = [0i32; 8];
+                        for j in 0..n_acc { cpos[j] = pos + (j as i32); }
+                        r0.scratch.peer_flag.zero_async(&r0.stream)?;
+                        r0.commit_spec_state(slot, matched)?;
+                        df0.scratch.ctx_pos.copy_from_host_async(&cpos[..n_acc], &r0.stream)?;
+                        catrt_model::dflash::enqueue_push_context_kv(&r0.kernels, &r0.stream, df0, kv0, 0, 0, n_acc as i32)?;
+                        r0.stream.sync()
+                    })();
+                    bd_ref.wait();
+                    r0_c_res?;
+                    if let Some(e) = r1_err_ref.lock().unwrap().take() { return Err(e); }
+                }
+                Ok(())
+            };
 
             loop {
                 // Check for newly arrived concurrent requests -> seamlessly switch to batch decode!
@@ -733,56 +694,89 @@ fn run_dflash_session(
                     || seq.req.tx.is_closed()
                     || seq.pos >= max_pos_limit
                     || ((seq.pos >= 3968) != is_sparse_session)
+                    || (seq.pos as usize) + (m_ver as usize) > bt_limit_pos
                 {
-                    break;
-                }
-                if (seq.pos as usize) + (m_ver as usize) > bt_limit_pos {
-                    // Crossed 4096 boundary -> exit inner loop to allocate next KV block cleanly!
+                    flush_commit(r0, &mut pending_commit)?;
                     break;
                 }
 
                 let bonus_tok = seq.pending_tok;
                 let pos = seq.pos;
-
-                // 1. Draft (ZERO pre-launch sync, ZERO zero_async, fused draft_ids DtoHAsync!)
-                let d_drv = catrt_cuda::driver()?;
-                *cmd_ref.lock().unwrap() = SpecCmd::Draft { bonus: bonus_tok, pos };
-                bs_ref.wait();
-                let r0_d_res = (|| -> Result<(), String> {
-                    let mut q_toks = [DF_MASK_TOKEN_ID; 8];
-                    q_toks[0] = bonus_tok;
-                    df0.scratch.q_tok_ids.copy_from_host_async(&q_toks[..m_ver as usize], &r0.stream)?;
-                    df0.scratch.anchor_id.copy_from_host_async(&[bonus_tok], &r0.stream)?;
-                    df0.scratch.q_pos0_dev.copy_from_host_async(&[pos], &r0.stream)?;
-                    d0r.launch(&r0.stream)?;
-                    unsafe {
-                        catrt_cuda::check((d_drv.cuMemcpyDtoHAsync_v2)(drafts_buf.as_mut_ptr() as *mut c_void, df0.scratch.draft_ids.ptr, k_steps * 4, r0.stream.raw), "df drafts")?;
-                    }
-                    r0.stream.sync()
-                })();
-                bd_ref.wait();
-                r0_d_res?;
-                if let Some(e) = r1_err_ref.lock().unwrap().take() { return Err(e); }
-
-                // 2. Verify (ZERO pre-launch sync, ZERO zero_async, fused output/filter-header DtoHAsync!)
-                let mut vtoks = [0i32; 8];
-                vtoks[0] = bonus_tok;
-                vtoks[1..m_ver as usize].copy_from_slice(&drafts_buf[..k_steps]);
                 let pctx = seq.prev_ctx;
                 let n_rows = m_ver as usize;
+                let commit_now = pending_commit.take();
+
+                // ZERO-BUBBLE SINGLE-SYNC ROUND: stage all round metadata into page-locked PinnedHostMeta BEFORE bs_ref.wait()!
+                unsafe {
+                    let sm = std::slice::from_raw_parts_mut(hm_ref.small_i32.host_ptr, hm_ref.small_i32.len);
+                    let h_pos = std::slice::from_raw_parts_mut(hm_ref.positions.host_ptr, n_rows);
+                    let h_sl = std::slice::from_raw_parts_mut(hm_ref.slot_map.host_ptr, n_rows);
+                    let h_csl = std::slice::from_raw_parts_mut(hm_ref.comp_slot_map.host_ptr, n_rows);
+                    let h_ng = std::slice::from_raw_parts_mut(hm_ref.qsa_ng.host_ptr, n_rows);
+                    if let Some((_, prev_pos, prev_n_acc)) = commit_now {
+                        for j in 0..prev_n_acc { sm[296 + j] = prev_pos + (j as i32); }
+                    }
+                    sm[304] = bonus_tok;
+                    for j in 1..n_rows { sm[304 + j] = DF_MASK_TOKEN_ID; }
+                    sm[316] = pos;
+                    sm[20] = pctx[0];
+                    sm[21] = pctx[1];
+                    for j in 0..n_rows {
+                        let p = pos + (j as i32);
+                        h_pos[j] = p;
+                        let bidx = (p as usize) / QSA_BLOCK_SIZE;
+                        let boff = (p as usize) % QSA_BLOCK_SIZE;
+                        h_sl[j] = (bt_const[bidx] as i64) * (QSA_BLOCK_SIZE as i64) + (boff as i64);
+                        h_csl[j] = if (p & 3) == 3 {
+                            (bt_const[bidx] as i64) * ((QSA_BLOCK_SIZE / 4) as i64) + ((boff >> 2) as i64)
+                        } else { -1 };
+                        h_ng[j] = (p + 1) >> 2;
+                    }
+                }
+                let d_drv = catrt_cuda::driver()?;
                 let mut gm0 = [0.0f32; 8];
                 let mut se0 = [0.0f32; 8];
                 let mut cnt0 = [0u32; 8];
-                *cmd_ref.lock().unwrap() = SpecCmd::Verify {
-                    toks: vtoks,
-                    len: n_rows,
-                    pos,
-                    prev_ctx: pctx,
+                let mut rows0: Vec<Vec<(i32, f32)>> = Vec::new();
+                *cmd_ref.lock().unwrap() = SpecCmd::StepRound {
+                    commit: commit_now.map(|(m, _, na)| (m, na)),
                     compute_logits: !is_greedy,
+                    spec_filter: can_gpu_filter,
                 };
                 bs_ref.wait();
-                let r0_v_res = (|| -> Result<(), String> {
-                    upload_slot0_dynamic(r0, &vtoks[..n_rows], pos, pctx, &bt_const)?;
+                let r0_res = (|| -> Result<(), String> {
+                    let df0 = r0.dflash.as_ref().unwrap();
+                    let sm = hm_ref.small_i32.as_slice();
+                    if let Some((prev_matched, _, prev_n_acc)) = commit_now {
+                        r0.commit_spec_state(slot, prev_matched)?;
+                        df0.scratch.ctx_pos.copy_from_host_async(&sm[296..296 + prev_n_acc], &r0.stream)?;
+                        catrt_model::dflash::enqueue_push_context_kv(&r0.kernels, &r0.stream, df0, kv0, 0, 0, prev_n_acc as i32)?;
+                    }
+                    df0.scratch.q_tok_ids.copy_from_host_async(&sm[304..304 + n_rows], &r0.stream)?;
+                    df0.scratch.anchor_id.copy_from_host_async(&sm[304..305], &r0.stream)?;
+                    df0.scratch.q_pos0_dev.copy_from_host_async(&sm[316..317], &r0.stream)?;
+                    r0.scratch.positions.copy_from_host_async(&hm_ref.positions.as_slice()[..n_rows], &r0.stream)?;
+                    r0.scratch.slot_map.copy_from_host_async(&hm_ref.slot_map.as_slice()[..n_rows], &r0.stream)?;
+                    r0.scratch.comp_slot_map.copy_from_host_async(&hm_ref.comp_slot_map.as_slice()[..n_rows], &r0.stream)?;
+                    r0.scratch.ngram_ctx.copy_from_host_async(&sm[20..22], &r0.stream)?;
+                    r0.scratch.qsa_num_groups.copy_from_host_async(&hm_ref.qsa_ng.as_slice()[..n_rows], &r0.stream)?;
+                    d0r.launch(&r0.stream)?;
+                    {
+                        let mut aid = df0.scratch.anchor_id.ptr;
+                        let mut did = df0.scratch.draft_ids.ptr;
+                        let mut vto = r0.scratch.tok_ids.ptr;
+                        let mut doff = 0i32;
+                        let mut ks = k_steps as i32;
+                        let mut p = [
+                            &mut aid as *mut _ as *mut c_void, &mut did as *mut _ as *mut c_void,
+                            &mut vto as *mut _ as *mut c_void, &mut doff as *mut _ as *mut c_void,
+                            &mut ks as *mut _ as *mut c_void,
+                        ];
+                        unsafe { r0.kernels.dflash_draft_to_verify_toks_i32.launch((1, 1, 1), (32, 1, 1), 0, &r0.stream, &mut p)?; }
+                    }
+                    unsafe {
+                        catrt_cuda::check((d_drv.cuMemcpyDtoHAsync_v2)(r0.out_tok_host.host_ptr.add(8) as *mut c_void, df0.scratch.draft_ids.ptr, k_steps * 4, r0.stream.raw), "df drafts")?;
+                    }
                     let gr0 = if is_greedy { va0r } else { vl0r };
                     gr0.launch(&r0.stream)?;
                     if is_greedy {
@@ -790,24 +784,21 @@ fn run_dflash_session(
                             catrt_cuda::check((d_drv.cuMemcpyDtoHAsync_v2)(r0.out_tok_host.host_ptr as *mut c_void, r0.scratch.out_tok_ids.ptr, n_rows * 4, r0.stream.raw), "v0 tgt")?;
                         }
                     } else if can_gpu_filter {
-                        unsafe {
-                            catrt_cuda::check((d_drv.cuMemcpyDtoHAsync_v2)(r0.lm_gmax_host.host_ptr as *mut c_void, r0.scratch.lm_gmax.ptr, n_rows * 4, r0.stream.raw), "v0 gm")?;
-                            catrt_cuda::check((d_drv.cuMemcpyDtoHAsync_v2)(r0.lm_se_host.host_ptr as *mut c_void, r0.scratch.lm_loc_sumexp.ptr, n_rows * 4, r0.stream.raw), "v0 se")?;
-                            catrt_cuda::check((d_drv.cuMemcpyDtoHAsync_v2)(r0.lm_cnt_host.host_ptr as *mut c_void, r0.scratch.lm_cand_counts.ptr, n_rows * 4, r0.stream.raw), "v0 cnt")?;
-                        }
+                        r0.enqueue_spec_filter_dtoh(n_rows, true)?;
                     }
+                    r0.scratch.peer_flag.zero_async(&r0.stream)?;
                     r0.stream.sync()?;
+                    drafts_buf[..k_steps].copy_from_slice(&r0.out_tok_host.as_slice()[8..8 + k_steps]);
                     if is_greedy {
                         tgt_buf[..n_rows].copy_from_slice(&r0.out_tok_host.as_slice()[..n_rows]);
                     } else if can_gpu_filter {
-                        gm0[..n_rows].copy_from_slice(&r0.lm_gmax_host.as_slice()[..n_rows]);
-                        se0[..n_rows].copy_from_slice(&r0.lm_se_host.as_slice()[..n_rows]);
-                        cnt0[..n_rows].copy_from_slice(&r0.lm_cnt_host.as_slice()[..n_rows]);
+                        let (gm, se, cnt, rws) = r0.finish_spec_filter_rows(n_rows, true)?;
+                        gm0 = gm; se0 = se; cnt0 = cnt; rows0 = rws;
                     }
                     Ok(())
                 })();
                 bd_ref.wait();
-                r0_v_res?;
+                r0_res?;
                 if let Some(e) = r1_err_ref.lock().unwrap().take() { return Err(e); }
 
                 let (matched, outcomes) = if is_greedy {
@@ -821,49 +812,12 @@ fn run_dflash_session(
                     (m, outs)
                 } else {
                     let fast_opt = if can_gpu_filter {
-                        // Read compact GPU-filtered candidates in PARALLEL with pinned async DMA!
-                        *cmd_ref.lock().unwrap() = SpecCmd::ReadFilter { n_rows };
-                        bs_ref.wait();
                         let max_c = catrt_model::engine::LM_FILTER_MAX_CANDS;
-                        let mut overflow0 = false;
-                        let r0_rf_res = (|| -> Result<Vec<Vec<(i32, f32)>>, String> {
-                            for row in 0..n_rows {
-                                let c0 = cnt0[row] as usize;
-                                if c0 > max_c {
-                                    overflow0 = true;
-                                } else if c0 > 0 {
-                                    let off = (row * max_c * 4) as u64;
-                                    unsafe {
-                                        catrt_cuda::check((d_drv.cuMemcpyDtoHAsync_v2)(r0.lm_cids_host.host_ptr.add(row * max_c) as *mut c_void, r0.scratch.lm_cand_ids.ptr + off, c0 * 4, r0.stream.raw), "df cids0")?;
-                                        catrt_cuda::check((d_drv.cuMemcpyDtoHAsync_v2)(r0.lm_cvals_host.host_ptr.add(row * max_c) as *mut c_void, r0.scratch.lm_cand_vals.ptr + off, c0 * 4, r0.stream.raw), "df cvals0")?;
-                                    }
-                                }
-                            }
-                            r0.stream.sync()?;
-                            let mut rows0: Vec<Vec<(i32, f32)>> = Vec::with_capacity(n_rows);
-                            let ci = r0.lm_cids_host.as_slice();
-                            let cv = r0.lm_cvals_host.as_slice();
-                            for row in 0..n_rows {
-                                let c0 = cnt0[row] as usize;
-                                if c0 > 0 && c0 <= max_c {
-                                    let base = row * max_c;
-                                    let mut v = Vec::with_capacity(c0);
-                                    for j in 0..c0 { v.push((ci[base + j], cv[base + j])); }
-                                    rows0.push(v);
-                                } else {
-                                    rows0.push(Vec::new());
-                                }
-                            }
-                            Ok(rows0)
-                        })();
-                        bd_ref.wait();
-                        let rows0 = r0_rf_res?;
-                        if let Some(e) = r1_err_ref.lock().unwrap().take() { return Err(e); }
                         let (se1, cnt1, rows1) = {
                             let mut g = r1_filt_ref.lock().unwrap();
                             (g.0, g.1, std::mem::take(&mut g.2))
                         };
-                        let overflow = overflow0 || (0..n_rows).any(|row| (cnt1[row] as usize) > max_c);
+                        let overflow = (0..n_rows).any(|row| (cnt0[row] as usize) > max_c || (cnt1[row] as usize) > max_c);
                         if !overflow {
                             let mut cands_all: Vec<Vec<(i32, f32)>> = Vec::with_capacity(n_rows);
                             let mut z_tot: Vec<f64> = Vec::with_capacity(n_rows);
@@ -902,19 +856,7 @@ fn run_dflash_session(
                     }
                 };
 
-                // 3. Enqueue Commit + push_context on both GPUs asynchronously while CPU emits SSE deltas!
                 let n_acc = matched + 1;
-                *cmd_ref.lock().unwrap() = SpecCmd::CommitPush { matched, pos, n_acc };
-                bs_ref.wait();
-                let r0_enq_res = (|| -> Result<(), String> {
-                    let mut cpos = [0i32; 8];
-                    for j in 0..n_acc { cpos[j] = pos + (j as i32); }
-                    r0.scratch.peer_flag.zero_async(&r0.stream)?;
-                    r0.commit_spec_state(slot, matched)?;
-                    df0.scratch.ctx_pos.copy_from_host_async(&cpos[..n_acc], &r0.stream)?;
-                    catrt_model::dflash::enqueue_push_context_kv(&r0.kernels, &r0.stream, df0, kv0, 0, 0, n_acc as i32)
-                })();
-
                 metrics.accepted_tokens.fetch_add(matched as u64, Ordering::Relaxed);
                 metrics.drafts.fetch_add(1, Ordering::Relaxed);
                 metrics.draft_tokens.fetch_add(k_steps as u64, Ordering::Relaxed);
@@ -950,15 +892,13 @@ fn run_dflash_session(
                     }
                 }
 
-                let r0_sync_res = if r0_enq_res.is_ok() { r0.stream.sync() } else { r0_enq_res };
-                bd_ref.wait();
-                r0_sync_res?;
-                if let Some(e) = r1_err_ref.lock().unwrap().take() { return Err(e); }
-
                 if done_reason.is_some() {
+                    // Sequence finished & will be removed immediately; no need to commit dead slot state!
                     break;
                 }
                 seq.pending_tok = outcomes.last().unwrap().token;
+                // Defer CommitPush into the start of the NEXT round's single-sync stream!
+                pending_commit = Some((matched, pos, n_acc));
             }
             Ok(done_reason)
         })();
@@ -1044,14 +984,7 @@ fn run_batch_decode_session(
 
     #[derive(Clone, Copy)]
     enum BatchCmd {
-        Step {
-            tok_ids: [i32; MAX_SEQS],
-            positions: [i32; MAX_SEQS],
-            ng_ctx: [i32; MAX_SEQS * 2],
-            slot_map: [i64; MAX_SEQS],
-            comp_slot_map: [i64; MAX_SEQS],
-            ng_vec: [i32; MAX_SEQS],
-        },
+        Step,
         Stop,
     }
 
@@ -1063,6 +996,7 @@ fn run_batch_decode_session(
 
     let r0 = &mut eng.r0;
     let r1 = &mut eng.r1;
+    let hm_ref = eng.host_meta.as_ref().unwrap();
     let cmd_ref = &cmd;
     let r1_err_ref = &r1_err;
     let r1_filt_ref = &r1_filt;
@@ -1080,57 +1014,27 @@ fn run_batch_decode_session(
                 let act = *cmd_ref.lock().unwrap();
                 match act {
                     BatchCmd::Stop => break,
-                    BatchCmd::Step { tok_ids, positions, ng_ctx, slot_map, comp_slot_map, ng_vec } => {
+                    BatchCmd::Step => {
                         let er = (|| -> Result<(), String> {
-                            let d = catrt_cuda::driver()?;
-                            r1.scratch.tok_ids.copy_from_host_async(&tok_ids[..n], &r1.stream)?;
-                            r1.scratch.positions.copy_from_host_async(&positions[..n], &r1.stream)?;
-                            r1.scratch.slot_map.copy_from_host_async(&slot_map[..n], &r1.stream)?;
-                            r1.scratch.comp_slot_map.copy_from_host_async(&comp_slot_map[..n], &r1.stream)?;
-                            r1.scratch.ngram_ctx.copy_from_host_async(&ng_ctx[..n * 2], &r1.stream)?;
-                            r1.scratch.qsa_num_groups.copy_from_host_async(&ng_vec[..n], &r1.stream)?;
+                            let sm = hm_ref.small_i32.as_slice();
+                            r1.scratch.tok_ids.copy_from_host_async(&hm_ref.tok_ids.as_slice()[..n], &r1.stream)?;
+                            r1.scratch.positions.copy_from_host_async(&hm_ref.positions.as_slice()[..n], &r1.stream)?;
+                            r1.scratch.slot_map.copy_from_host_async(&hm_ref.slot_map.as_slice()[..n], &r1.stream)?;
+                            r1.scratch.comp_slot_map.copy_from_host_async(&hm_ref.comp_slot_map.as_slice()[..n], &r1.stream)?;
+                            r1.scratch.ngram_ctx.copy_from_host_async(&sm[20..20 + n * 2], &r1.stream)?;
+                            r1.scratch.qsa_num_groups.copy_from_host_async(&hm_ref.qsa_ng.as_slice()[..n], &r1.stream)?;
                             g1.launch(&r1.stream)?;
                             if any_logits {
-                                unsafe {
-                                    catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r1.lm_se_host.host_ptr as *mut c_void, r1.scratch.lm_loc_sumexp.ptr, n * 4, r1.stream.raw), "b1 se")?;
-                                    catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r1.lm_cnt_host.host_ptr as *mut c_void, r1.scratch.lm_cand_counts.ptr, n * 4, r1.stream.raw), "b1 cnt")?;
-                                }
+                                r1.enqueue_spec_filter_dtoh(n, false)?;
                             }
                             r1.scratch.peer_flag.zero_async(&r1.stream)?;
                             r1.stream.sync()?;
                             if any_logits {
-                                let max_c = catrt_model::engine::LM_FILTER_MAX_CANDS;
-                                let cnts = r1.lm_cnt_host.as_slice();
-                                let mut any_c = false;
-                                for row in 0..n {
-                                    let c = cnts[row] as usize;
-                                    if c > 0 && c <= max_c {
-                                        any_c = true;
-                                        let off = (row * max_c * 4) as u64;
-                                        unsafe {
-                                            catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r1.lm_cids_host.host_ptr.add(row * max_c) as *mut c_void, r1.scratch.lm_cand_ids.ptr + off, c * 4, r1.stream.raw), "b1 cids")?;
-                                            catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r1.lm_cvals_host.host_ptr.add(row * max_c) as *mut c_void, r1.scratch.lm_cand_vals.ptr + off, c * 4, r1.stream.raw), "b1 cvals")?;
-                                        }
-                                    }
-                                }
-                                if any_c { r1.stream.sync()?; }
+                                let (_gm1, se1, cnt1, rows1) = r1.finish_spec_filter_rows(n, false)?;
                                 let mut g = r1_filt_ref.lock().unwrap();
-                                g.0[..n].copy_from_slice(&r1.lm_se_host.as_slice()[..n]);
-                                g.1[..n].copy_from_slice(&cnts[..n]);
-                                let ci = r1.lm_cids_host.as_slice();
-                                let cv = r1.lm_cvals_host.as_slice();
-                                g.2.clear();
-                                for row in 0..n {
-                                    let c = g.1[row] as usize;
-                                    if c > 0 && c <= max_c {
-                                        let base = row * max_c;
-                                        let mut v = Vec::with_capacity(c);
-                                        for j in 0..c { v.push((ci[base + j], cv[base + j])); }
-                                        g.2.push(v);
-                                    } else {
-                                        g.2.push(Vec::new());
-                                    }
-                                }
+                                g.0 = se1;
+                                g.1 = cnt1;
+                                g.2 = rows1;
                             }
                             Ok(())
                         })();
@@ -1162,42 +1066,42 @@ fn run_batch_decode_session(
                 }
                 if need_break { break; }
 
-                let mut tok_ids = [0i32; MAX_SEQS];
-                let mut positions = [0i32; MAX_SEQS];
-                let mut ng_ctx = [0i32; MAX_SEQS * 2];
-                let mut slot_map = [0i64; MAX_SEQS];
-                let mut comp_slot_map = [0i64; MAX_SEQS];
-                let mut ng_vec = [0i32; MAX_SEQS];
-                for (i, s) in active.iter().enumerate() {
-                    tok_ids[i] = s.pending_tok;
-                    positions[i] = s.pos;
-                    ng_ctx[i * 2] = s.prev_ctx[0];
-                    ng_ctx[i * 2 + 1] = s.prev_ctx[1];
-                    let bidx = (s.pos as usize) / QSA_BLOCK_SIZE;
-                    let boff = (s.pos as usize) % QSA_BLOCK_SIZE;
-                    slot_map[i] = (s.block_table[bidx] as i64) * (QSA_BLOCK_SIZE as i64) + (boff as i64);
-                    comp_slot_map[i] = if (s.pos & 3) == 3 {
-                        (s.block_table[bidx] as i64) * ((QSA_BLOCK_SIZE / 4) as i64) + ((boff >> 2) as i64)
-                    } else { -1 };
-                    ng_vec[i] = (s.pos + 1) >> 2;
+                unsafe {
+                    let sm = std::slice::from_raw_parts_mut(hm_ref.small_i32.host_ptr, hm_ref.small_i32.len);
+                    let h_tok = std::slice::from_raw_parts_mut(hm_ref.tok_ids.host_ptr, n);
+                    let h_pos = std::slice::from_raw_parts_mut(hm_ref.positions.host_ptr, n);
+                    let h_sl = std::slice::from_raw_parts_mut(hm_ref.slot_map.host_ptr, n);
+                    let h_csl = std::slice::from_raw_parts_mut(hm_ref.comp_slot_map.host_ptr, n);
+                    let h_ng = std::slice::from_raw_parts_mut(hm_ref.qsa_ng.host_ptr, n);
+                    for (i, s) in active.iter().enumerate() {
+                        h_tok[i] = s.pending_tok;
+                        h_pos[i] = s.pos;
+                        sm[20 + i * 2] = s.prev_ctx[0];
+                        sm[20 + i * 2 + 1] = s.prev_ctx[1];
+                        let bidx = (s.pos as usize) / QSA_BLOCK_SIZE;
+                        let boff = (s.pos as usize) % QSA_BLOCK_SIZE;
+                        h_sl[i] = (s.block_table[bidx] as i64) * (QSA_BLOCK_SIZE as i64) + (boff as i64);
+                        h_csl[i] = if (s.pos & 3) == 3 {
+                            (s.block_table[bidx] as i64) * ((QSA_BLOCK_SIZE / 4) as i64) + ((boff >> 2) as i64)
+                        } else { -1 };
+                        h_ng[i] = (s.pos + 1) >> 2;
+                    }
                 }
 
-                *cmd_ref.lock().unwrap() = BatchCmd::Step { tok_ids, positions, ng_ctx, slot_map, comp_slot_map, ng_vec };
+                *cmd_ref.lock().unwrap() = BatchCmd::Step;
                 bs_ref.wait();
+                let mut r0_filt_opt: Option<([f32; 8], [f32; 8], [u32; 8], Vec<Vec<(i32, f32)>>)> = None;
                 let r0_step_res = (|| -> Result<(), String> {
-                    r0.scratch.tok_ids.copy_from_host_async(&tok_ids[..n], &r0.stream)?;
-                    r0.scratch.positions.copy_from_host_async(&positions[..n], &r0.stream)?;
-                    r0.scratch.slot_map.copy_from_host_async(&slot_map[..n], &r0.stream)?;
-                    r0.scratch.comp_slot_map.copy_from_host_async(&comp_slot_map[..n], &r0.stream)?;
-                    r0.scratch.ngram_ctx.copy_from_host_async(&ng_ctx[..n * 2], &r0.stream)?;
-                    r0.scratch.qsa_num_groups.copy_from_host_async(&ng_vec[..n], &r0.stream)?;
+                    let sm = hm_ref.small_i32.as_slice();
+                    r0.scratch.tok_ids.copy_from_host_async(&hm_ref.tok_ids.as_slice()[..n], &r0.stream)?;
+                    r0.scratch.positions.copy_from_host_async(&hm_ref.positions.as_slice()[..n], &r0.stream)?;
+                    r0.scratch.slot_map.copy_from_host_async(&hm_ref.slot_map.as_slice()[..n], &r0.stream)?;
+                    r0.scratch.comp_slot_map.copy_from_host_async(&hm_ref.comp_slot_map.as_slice()[..n], &r0.stream)?;
+                    r0.scratch.ngram_ctx.copy_from_host_async(&sm[20..20 + n * 2], &r0.stream)?;
+                    r0.scratch.qsa_num_groups.copy_from_host_async(&hm_ref.qsa_ng.as_slice()[..n], &r0.stream)?;
                     g0.launch(&r0.stream)?;
                     if any_logits {
-                        unsafe {
-                            catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r0.lm_gmax_host.host_ptr as *mut c_void, r0.scratch.lm_gmax.ptr, n * 4, r0.stream.raw), "b0 gm")?;
-                            catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r0.lm_se_host.host_ptr as *mut c_void, r0.scratch.lm_loc_sumexp.ptr, n * 4, r0.stream.raw), "b0 se")?;
-                            catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r0.lm_cnt_host.host_ptr as *mut c_void, r0.scratch.lm_cand_counts.ptr, n * 4, r0.stream.raw), "b0 cnt")?;
-                        }
+                        r0.enqueue_spec_filter_dtoh(n, true)?;
                     } else {
                         unsafe {
                             catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r0.out_tok_host.host_ptr as *mut c_void, r0.scratch.out_tok_ids.ptr, n * 4, r0.stream.raw), "b0 otok")?;
@@ -1206,21 +1110,7 @@ fn run_batch_decode_session(
                     r0.scratch.peer_flag.zero_async(&r0.stream)?;
                     r0.stream.sync()?;
                     if any_logits {
-                        let max_c = catrt_model::engine::LM_FILTER_MAX_CANDS;
-                        let cnts = r0.lm_cnt_host.as_slice();
-                        let mut any_c = false;
-                        for row in 0..n {
-                            let c = cnts[row] as usize;
-                            if c > 0 && c <= max_c {
-                                any_c = true;
-                                let off = (row * max_c * 4) as u64;
-                                unsafe {
-                                    catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r0.lm_cids_host.host_ptr.add(row * max_c) as *mut c_void, r0.scratch.lm_cand_ids.ptr + off, c * 4, r0.stream.raw), "b0 cids")?;
-                                    catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r0.lm_cvals_host.host_ptr.add(row * max_c) as *mut c_void, r0.scratch.lm_cand_vals.ptr + off, c * 4, r0.stream.raw), "b0 cvals")?;
-                                }
-                            }
-                        }
-                        if any_c { r0.stream.sync()?; }
+                        r0_filt_opt = Some(r0.finish_spec_filter_rows(n, true)?);
                     }
                     Ok(())
                 })();
@@ -1250,12 +1140,7 @@ fn run_batch_decode_session(
                     }
                     if !finished_out.is_empty() { break; }
                 } else {
-                    let mut gm0 = [0.0f32; 8];
-                    let mut se0 = [0.0f32; 8];
-                    let mut cnt0 = [0u32; 8];
-                    gm0[..n].copy_from_slice(&r0.lm_gmax_host.as_slice()[..n]);
-                    se0[..n].copy_from_slice(&r0.lm_se_host.as_slice()[..n]);
-                    cnt0[..n].copy_from_slice(&r0.lm_cnt_host.as_slice()[..n]);
+                    let (gm0, se0, cnt0, mut rows0) = r0_filt_opt.unwrap();
 
                     let max_c = catrt_model::engine::LM_FILTER_MAX_CANDS;
 
@@ -1263,8 +1148,6 @@ fn run_batch_decode_session(
                         let mut g = r1_filt_ref.lock().unwrap();
                         (g.0, g.1, std::mem::take(&mut g.2))
                     };
-                    let ci0 = r0.lm_cids_host.as_slice();
-                    let cv0 = r0.lm_cvals_host.as_slice();
                     fallback_rows.clear();
                     for (i, seq) in active.iter_mut().enumerate() {
                         let c0 = cnt0[i] as usize;
@@ -1273,9 +1156,7 @@ fn run_batch_decode_session(
                             fallback_rows.push(i);
                             continue;
                         }
-                        let mut merged = Vec::with_capacity(c0 + c1);
-                        let base = i * max_c;
-                        for j in 0..c0 { merged.push((ci0[base + j], cv0[base + j])); }
+                        let mut merged = std::mem::take(&mut rows0[i]);
                         merged.extend_from_slice(&rows1[i]);
                         let zt = (se0[i] as f64) + (se1[i] as f64);
                         if let Some(oc) = sample_from_gpu_cands(gm0[i], zt, &merged, &seq.req.params, &mut seq.rng) {
