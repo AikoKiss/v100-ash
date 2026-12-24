@@ -61,7 +61,7 @@ pub unsafe fn lane_id() -> u32 {
 
 #[inline(always)]
 pub unsafe fn bar_sync() {
-    asm!("bar.sync 0;", options(nostack));
+    core::arch::nvptx::_syncthreads();
 }
 
 #[inline(always)]

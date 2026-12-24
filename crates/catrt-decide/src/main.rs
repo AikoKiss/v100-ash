@@ -35,8 +35,7 @@ const ATTN_KV_HEADS: usize = 2;
 const ATTN_D: usize = 256;
 const ATTN_QKV_OUT: usize = ATTN_Q_HEADS * 2 * ATTN_D + ATTN_KV_HEADS * 2 * ATTN_D; // 5120
 const MAX_CHUNK: usize = 2048;
-const DEFAULT_MAX_KV: usize = 8192;
-const MAX_REQUEST_TOKENS_DEFAULT: usize = 131072;
+const DEFAULT_MAX_KV: usize = 32768;
 const MAX_Q_SLOTS: usize = 2048;
 
 struct DecideKernels {
@@ -54,9 +53,12 @@ struct DecideKernels {
     swiglu: CudaFunc,
     gather_norm: CudaFunc,
     classify: CudaFunc,
-    gemm_128x128: CudaFunc,
-    gemm_64x64: CudaFunc,
+    gemv_m8: CudaFunc,
     gemm_m16: CudaFunc,
+    gemm_64x64: CudaFunc,
+    gemm_64x64_splitk: CudaFunc,
+    splitk_reduce: CudaFunc,
+    gemm_128x128: CudaFunc,
 }
 
 impl DecideKernels {
@@ -65,14 +67,14 @@ impl DecideKernels {
         let f = |n: &str| m.get_function(n);
         let gdn_prep_ap = f("gdn_chunk_prep_ap_sm70_f16")?;
         let gdn_recurrent = f("gdn_chunk_recurrent_sm70_f32")?;
-        let gemm_128x128 = f("gemm_fp16_hmma_128x128_v2")?;
-        let _ = gemm_128x128.set_max_dynamic_smem(32768);
+        gdn_recurrent.set_max_dynamic_smem(65152)?;
+        let gemv_m8 = f("gemv_fp16_m8")?;
+        let gemm_m16 = f("gemm_fp16_hmma_m16_bn16")?;
         let gemm_64x64 = f("gemm_fp16_hmma_64x64")?;
-        let gemm_m16 = f("gemm_fp16_hmma_m16")?;
-        let _ = gdn_prep_ap.set_max_dynamic_smem(35328);
-        let _ = gdn_recurrent.set_max_dynamic_smem(61056);
-        let _ = gemm_64x64.set_max_dynamic_smem(20480);
-        let _ = gemm_m16.set_max_dynamic_smem(13824);
+        let gemm_64x64_splitk = f("gemm_fp16_hmma_64x64_splitk")?;
+        let splitk_reduce = f("splitk_reduce_f32_to_f16")?;
+        let gemm_128x128 = f("gemm_fp16_hmma_128x128_v2")?;
+        gemm_128x128.set_preferred_smem_carveout(100)?;
         let embed_lookup = f("q35_embed_lookup_f16")?;
         let res_gemma_norm = f("q35_residual_gemma_rmsnorm_f16")?;
         let gdn_prep_qkv = f("gdn_chunk_prep_qkv_gate_f16")?;
@@ -81,8 +83,7 @@ impl DecideKernels {
         let qk_norm_rope = f("q35_qk_norm_partial_rope_f16")?;
         let causal_attn_gated = f("q35_causal_flash_attn_gated_f16")?;
         let causal_attn_gated_hmma = f("q35_causal_flash_attn_gated_hmma_f16")?;
-        let _ = causal_attn_gated_hmma.set_max_dynamic_smem(27840);
-        let _ = causal_attn_gated_hmma.set_preferred_smem_carveout(100);
+        causal_attn_gated_hmma.set_preferred_smem_carveout(100)?;
         let swiglu = f("q35_swiglu_f16")?;
         let gather_norm = f("q35_gather_gemma_rmsnorm_f16")?;
         let classify = f("q35_classify_f32")?;
@@ -101,9 +102,12 @@ impl DecideKernels {
             swiglu,
             gather_norm,
             classify,
-            gemm_128x128,
-            gemm_64x64,
+            gemv_m8,
             gemm_m16,
+            gemm_64x64,
+            gemm_64x64_splitk,
+            splitk_reduce,
+            gemm_128x128,
         })
     }
 
@@ -113,6 +117,7 @@ impl DecideKernels {
         a: u64,
         b: u64,
         c: u64,
+        splitk_buf: u64,
         m: i32,
         n: i32,
         k: i32,
@@ -124,6 +129,59 @@ impl DecideKernels {
         let mut pm = m;
         let mut pn = n;
         let mut pk = k;
+        if m <= 8 {
+            let mut params = [
+                &mut pa as *mut _ as *mut c_void,
+                &mut pb as *mut _ as *mut c_void,
+                &mut pc as *mut _ as *mut c_void,
+                &mut ppeer as *mut _ as *mut c_void,
+                &mut pm as *mut _ as *mut c_void,
+                &mut pn as *mut _ as *mut c_void,
+                &mut pk as *mut _ as *mut c_void,
+            ];
+            let gx = ((n as u32) + 3) / 4;
+            return unsafe { self.gemv_m8.launch((gx, 1, 1), (128, 1, 1), 0, s, &mut params) };
+        }
+        if m <= 16 && (k & 63) == 0 {
+            let mut params = [
+                &mut pa as *mut _ as *mut c_void,
+                &mut pb as *mut _ as *mut c_void,
+                &mut pc as *mut _ as *mut c_void,
+                &mut ppeer as *mut _ as *mut c_void,
+                &mut pm as *mut _ as *mut c_void,
+                &mut pn as *mut _ as *mut c_void,
+                &mut pk as *mut _ as *mut c_void,
+            ];
+            let gx = ((n as u32) + 15) / 16;
+            return unsafe { self.gemm_m16.launch((gx, 1, 1), (128, 1, 1), 9216, s, &mut params) };
+        }
+        let gx64 = ((n as u32) + 63) / 64;
+        let gy64 = ((m as u32) + 63) / 64;
+        if m <= 64 && splitk_buf != 0 && (k & 127) == 0 && gx64 * gy64 < 40 {
+            let mut ppart = splitk_buf;
+            let mut ks = 4i32;
+            let mut p1 = [
+                &mut pa as *mut _ as *mut c_void,
+                &mut pb as *mut _ as *mut c_void,
+                &mut ppart as *mut _ as *mut c_void,
+                &mut pm as *mut _ as *mut c_void,
+                &mut pn as *mut _ as *mut c_void,
+                &mut pk as *mut _ as *mut c_void,
+                &mut ks as *mut _ as *mut c_void,
+            ];
+            unsafe { self.gemm_64x64_splitk.launch((gx64, gy64, 4), (128, 1, 1), 20480, s, &mut p1)?; }
+            let mut ppart2 = splitk_buf;
+            let mut p2 = [
+                &mut ppart2 as *mut _ as *mut c_void,
+                &mut pc as *mut _ as *mut c_void,
+                &mut ppeer as *mut _ as *mut c_void,
+                &mut pm as *mut _ as *mut c_void,
+                &mut pn as *mut _ as *mut c_void,
+                &mut ks as *mut _ as *mut c_void,
+            ];
+            let rgx = (((m as usize) * (n as usize) + 255) / 256) as u32;
+            return unsafe { self.splitk_reduce.launch((rgx, 1, 1), (256, 1, 1), 0, s, &mut p2) };
+        }
         let mut params = [
             &mut pa as *mut _ as *mut c_void,
             &mut pb as *mut _ as *mut c_void,
@@ -133,17 +191,12 @@ impl DecideKernels {
             &mut pn as *mut _ as *mut c_void,
             &mut pk as *mut _ as *mut c_void,
         ];
-        if m <= 16 {
-            let gx = ((n as u32) + 31) / 32;
-            unsafe { self.gemm_m16.launch((gx, 1, 1), (128, 1, 1), 13824, s, &mut params) }
-        } else if m >= 512 && (n % 128 == 0) {
+        if m <= 256 || n < 1024 {
+            unsafe { self.gemm_64x64.launch((gx64, gy64, 1), (128, 1, 1), 20480, s, &mut params) }
+        } else {
             let gx = ((n as u32) + 127) / 128;
             let gy = ((m as u32) + 127) / 128;
-            unsafe { self.gemm_128x128.launch((gx, gy, 1), (256, 1, 1), 32768, s, &mut params) }
-        } else {
-            let gx = ((n as u32) + 63) / 64;
-            let gy = ((m as u32) + 63) / 64;
-            unsafe { self.gemm_64x64.launch((gx, gy, 1), (128, 1, 1), 20480, s, &mut params) }
+            unsafe { self.gemm_128x128.launch((gx, gy, 1), (256, 1, 1), 34816, s, &mut params) }
         }
     }
 }
@@ -176,17 +229,17 @@ struct LayerWeights {
 }
 
 struct DecideEngine {
-    ctx: CudaContext,
     stream: CudaStream,
     kernels: DecideKernels,
     eps: f32,
+    vocab_size: i32,
     num_cls: usize,
     tok_emb: DeviceBuf,    // [248320, 1024] f16
     cls_w: DeviceBuf,      // [num_cls, 1024] f16
     final_norm_w: DeviceBuf,
     inv_freqs: DeviceBuf,  // [32] f32
     layers: Vec<LayerWeights>,
-    // Per-request state
+    // Per-request state (statically pre-allocated once at startup: zero runtime reallocations!)
     gdn_conv_states: Vec<DeviceBuf>, // 18 x [6144, 3] f16
     gdn_ssm_states: Vec<DeviceBuf>,  // 18 x [16, 128, 128] f32
     kv_cap: usize,
@@ -197,6 +250,7 @@ struct DecideEngine {
     d_h: DeviceBuf,
     d_norm: DeviceBuf,
     d_delta: DeviceBuf,
+    d_splitk: DeviceBuf,   // [4, 64, 8224] f32
     d_gdn_in: DeviceBuf,   // [MAX_CHUNK, 8224] f16
     d_q_norm: DeviceBuf,   // [16, MAX_CHUNK, 128] f16
     d_k_norm: DeviceBuf,   // [16, MAX_CHUNK, 128] f16
@@ -216,6 +270,7 @@ struct DecideEngine {
     d_slot_pos: DeviceBuf, // [MAX_Q_SLOTS] i32
     d_slot_h: DeviceBuf,   // [MAX_Q_SLOTS, 1024] f16
     d_logits: DeviceBuf,   // [MAX_Q_SLOTS, num_cls] f32
+    ctx: CudaContext,
 }
 
 fn load_bf16_as_f16(sf: &SafetensorFile, name: &str) -> Result<Vec<u16>, String> {
@@ -251,6 +306,7 @@ impl DecideEngine {
         cubin_path: &str,
         gpu: i32,
         classifier_ids: &[u32],
+        kv_cap: usize,
     ) -> Result<Self, String> {
         let t0 = Instant::now();
         let cfg_text = std::fs::read_to_string(Path::new(model_dir).join("config.json"))
@@ -274,6 +330,7 @@ impl DecideEngine {
 
         let sf = SafetensorFile::open(Path::new(model_dir).join("model.safetensors"))?;
         let emb_f16 = load_bf16_as_f16(&sf, "model.language_model.embed_tokens.weight")?;
+        let vocab_size = (emb_f16.len() / H) as i32;
         let num_cls = classifier_ids.len();
         let mut cls_host = Vec::with_capacity(num_cls * H);
         for &tid in classifier_ids {
@@ -365,15 +422,16 @@ impl DecideEngine {
         let mut k_caches = Vec::with_capacity(attn_count);
         let mut v_caches = Vec::with_capacity(attn_count);
         for _ in 0..attn_count {
-            k_caches.push(a(DEFAULT_MAX_KV * ATTN_KV_HEADS * ATTN_D * 2)?);
-            v_caches.push(a(DEFAULT_MAX_KV * ATTN_KV_HEADS * ATTN_D * 2)?);
+            k_caches.push(a(kv_cap * ATTN_KV_HEADS * ATTN_D * 2)?);
+            v_caches.push(a(kv_cap * ATTN_KV_HEADS * ATTN_D * 2)?);
         }
+        stream.sync()?;
 
         let eng = Self {
-            ctx,
             stream,
             kernels,
             eps,
+            vocab_size,
             num_cls,
             tok_emb,
             cls_w,
@@ -382,13 +440,14 @@ impl DecideEngine {
             layers,
             gdn_conv_states,
             gdn_ssm_states,
-            kv_cap: DEFAULT_MAX_KV,
+            kv_cap,
             k_caches,
             v_caches,
             d_tok_ids: a(MAX_CHUNK * 4)?,
             d_h: a(MAX_CHUNK * H * 2)?,
             d_norm: a(MAX_CHUNK * H * 2)?,
             d_delta: a(MAX_CHUNK * H * 2)?,
+            d_splitk: a(4 * 64 * GDN_IN_STRIDE * 4)?,
             d_gdn_in: a(MAX_CHUNK * GDN_IN_STRIDE * 2)?,
             d_q_norm: a(GDN_HK * MAX_CHUNK * GDN_D * 2)?,
             d_k_norm: a(GDN_HK * MAX_CHUNK * GDN_D * 2)?,
@@ -408,14 +467,16 @@ impl DecideEngine {
             d_slot_pos: a(MAX_Q_SLOTS * 4)?,
             d_slot_h: a(MAX_Q_SLOTS * H * 2)?,
             d_logits: a(MAX_Q_SLOTS * num_cls * 4)?,
+            ctx,
         };
         let (free_b, tot_b) = eng.ctx.mem_info().unwrap_or((0, 0));
         eprintln!(
-            "[catrt-decide] Loaded Qwen3.5-0.8B ({}L, {} GDN + {} Full, cls={}, gpu={}) in {:.2}s | VRAM free={:.2}/{:.2} GiB",
+            "[catrt-decide] Loaded Qwen3.5-0.8B ({}L, {} GDN + {} Full, cls={}, kv_cap={}, gpu={}) in {:.2}s | VRAM free={:.2}/{:.2} GiB",
             num_layers,
             gdn_count,
             attn_count,
             num_cls,
+            kv_cap,
             gpu,
             t0.elapsed().as_secs_f32(),
             free_b as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -424,28 +485,17 @@ impl DecideEngine {
         Ok(eng)
     }
 
-    fn ensure_kv_cap(&mut self, needed: usize) -> Result<(), String> {
-        if needed <= self.kv_cap {
-            return Ok(());
-        }
-        let new_cap = needed.next_power_of_two().min(MAX_REQUEST_TOKENS_DEFAULT);
-        self.ctx.bind()?;
-        let n = self.k_caches.len();
-        self.k_caches.clear();
-        self.v_caches.clear();
-        for _ in 0..n {
-            self.k_caches.push(DeviceBuf::alloc(new_cap * ATTN_KV_HEADS * ATTN_D * 2)?);
-            self.v_caches.push(DeviceBuf::alloc(new_cap * ATTN_KV_HEADS * ATTN_D * 2)?);
-        }
-        self.kv_cap = new_cap;
-        Ok(())
-    }
-
     fn classify_slots(&mut self, ids: &[i32], slots: &[usize]) -> Result<Vec<Vec<f32>>, String> {
-        self.ensure_kv_cap(ids.len())?;
+        if ids.is_empty() {
+            return Err("empty token sequence".into());
+        }
+        if ids.len() > self.kv_cap {
+            return Err(format!("request length {} exceeds pre-allocated kv_cap {}", ids.len(), self.kv_cap));
+        }
         self.ctx.bind()?;
         let s = &self.stream;
         let k = &self.kernels;
+        let sk = self.d_splitk.ptr;
 
         // Reset GDN states for this independent request
         for st in &self.gdn_conv_states {
@@ -465,19 +515,21 @@ impl DecideEngine {
 
             self.d_tok_ids.copy_from_host_async(chunk, s)?;
 
-            // Embed lookup
+            // Embed lookup (128-bit vectorized, bounds-checked against vocab_size!)
             {
                 let mut ti = self.d_tok_ids.ptr;
                 let mut te = self.tok_emb.ptr;
                 let mut ho = self.d_h.ptr;
                 let mut tl = t_len;
+                let mut vs = self.vocab_size;
                 let mut params = [
                     &mut ti as *mut _ as *mut c_void,
                     &mut te as *mut _ as *mut c_void,
                     &mut ho as *mut _ as *mut c_void,
                     &mut tl as *mut _ as *mut c_void,
+                    &mut vs as *mut _ as *mut c_void,
                 ];
-                unsafe { k.embed_lookup.launch((t_len as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
+                unsafe { k.embed_lookup.launch((t_len as u32, 1, 1), (128, 1, 1), 0, s, &mut params)?; }
             }
 
             let mut has_delta = false;
@@ -503,7 +555,7 @@ impl DecideEngine {
 
                 match &lw.attn {
                     LayerAttn::Gdn { in_proj_w, conv_w, a_log, dt_bias, norm_w, out_proj_w, gdn_idx } => {
-                        k.linear(s, self.d_norm.ptr, in_proj_w.ptr, self.d_gdn_in.ptr, t_len, GDN_IN_STRIDE as i32, H as i32)?;
+                        k.linear(s, self.d_norm.ptr, in_proj_w.ptr, self.d_gdn_in.ptr, sk, t_len, GDN_IN_STRIDE as i32, H as i32)?;
                         let cs = &self.gdn_conv_states[*gdn_idx];
                         let ss = &self.gdn_ssm_states[*gdn_idx];
                         // 1. Causal conv1d + SiLU + L2 norm + g/beta
@@ -575,7 +627,7 @@ impl DecideEngine {
                             let nc = ((t_len as u32) + 63) / 64;
                             unsafe { k.gdn_prep_ap.launch((nc, GDN_HV as u32, 1), (256, 1, 1), 35328, s, &mut params)?; }
                         }
-                        // 4. WY chunk-64 recurrence
+                        // 4. WY chunk-64 recurrence (padded zero-bank-conflict SMEM = 65152 B!)
                         {
                             let mut qn = self.d_q_norm.ptr;
                             let mut kn = self.d_k_norm.ptr;
@@ -596,7 +648,7 @@ impl DecideEngine {
                                 &mut tl as *mut _ as *mut c_void, &mut hk as *mut _ as *mut c_void,
                                 &mut hv as *mut _ as *mut c_void,
                             ];
-                            unsafe { k.gdn_recurrent.launch(((GDN_HV * 4) as u32, 1, 1), (256, 1, 1), 61056, s, &mut params)?; }
+                            unsafe { k.gdn_recurrent.launch(((GDN_HV * 4) as u32, 1, 1), (256, 1, 1), 65152, s, &mut params)?; }
                         }
                         // 5. RMSNormGated with **SiLU(z)**!
                         {
@@ -617,10 +669,10 @@ impl DecideEngine {
                             unsafe { k.gdn_silu_norm.launch((GDN_HV as u32, t_len as u32, 1), (128, 1, 1), 16, s, &mut params)?; }
                         }
                         // 6. out_proj -> d_delta
-                        k.linear(s, self.d_gdn_y.ptr, out_proj_w.ptr, self.d_delta.ptr, t_len, H as i32, GDN_Z_CH as i32)?;
+                        k.linear(s, self.d_gdn_y.ptr, out_proj_w.ptr, self.d_delta.ptr, sk, t_len, H as i32, GDN_Z_CH as i32)?;
                     }
                     LayerAttn::Full { qkv_proj_w, q_norm_w, k_norm_w, o_proj_w, attn_idx } => {
-                        k.linear(s, self.d_norm.ptr, qkv_proj_w.ptr, self.d_qkv.ptr, t_len, ATTN_QKV_OUT as i32, H as i32)?;
+                        k.linear(s, self.d_norm.ptr, qkv_proj_w.ptr, self.d_qkv.ptr, sk, t_len, ATTN_QKV_OUT as i32, H as i32)?;
                         let kc = &self.k_caches[*attn_idx];
                         let vc = &self.v_caches[*attn_idx];
                         {
@@ -659,15 +711,15 @@ impl DecideEngine {
                                 &mut ao as *mut _ as *mut c_void, &mut tl as *mut _ as *mut c_void,
                                 &mut stp as *mut _ as *mut c_void,
                             ];
-                            if t_len >= 64 {
+                            if t_len >= 16 {
                                 let gx = ((t_len as u32) + 15) / 16;
-                                unsafe { k.causal_attn_gated_hmma.launch((gx, ATTN_Q_HEADS as u32, 1), (128, 1, 1), 27840, s, &mut params)?; }
+                                unsafe { k.causal_attn_gated_hmma.launch((gx, ATTN_Q_HEADS as u32, 1), (128, 1, 1), 28864, s, &mut params)?; }
                             } else {
                                 let gx = ((t_len as u32) + 3) / 4;
                                 unsafe { k.causal_attn_gated.launch((gx, ATTN_Q_HEADS as u32, 1), (128, 1, 1), 16384, s, &mut params)?; }
                             }
                         }
-                        k.linear(s, self.d_attn_out.ptr, o_proj_w.ptr, self.d_delta.ptr, t_len, H as i32, (ATTN_Q_HEADS * ATTN_D) as i32)?;
+                        k.linear(s, self.d_attn_out.ptr, o_proj_w.ptr, self.d_delta.ptr, sk, t_len, H as i32, (ATTN_Q_HEADS * ATTN_D) as i32)?;
                     }
                 }
 
@@ -687,8 +739,8 @@ impl DecideEngine {
                     unsafe { k.res_gemma_norm.launch((t_len as u32, 1, 1), (256, 1, 1), 32, s, &mut params)?; }
                 }
 
-                // Dense SwiGLU MLP
-                k.linear(s, self.d_norm.ptr, lw.gate_up_w.ptr, self.d_gu.ptr, t_len, (2 * I) as i32, H as i32)?;
+                // Dense SwiGLU MLP (128-bit vectorized SwiGLU!)
+                k.linear(s, self.d_norm.ptr, lw.gate_up_w.ptr, self.d_gu.ptr, sk, t_len, (2 * I) as i32, H as i32)?;
                 {
                     let mut gup = self.d_gu.ptr;
                     let mut actp = self.d_act.ptr;
@@ -697,9 +749,9 @@ impl DecideEngine {
                         &mut gup as *mut _ as *mut c_void, &mut actp as *mut _ as *mut c_void,
                         &mut tl as *mut _ as *mut c_void,
                     ];
-                    unsafe { k.swiglu.launch((t_len as u32, 14, 1), (256, 1, 1), 0, s, &mut params)?; }
+                    unsafe { k.swiglu.launch((t_len as u32, 2, 1), (224, 1, 1), 0, s, &mut params)?; }
                 }
-                k.linear(s, self.d_act.ptr, lw.down_w.ptr, self.d_delta.ptr, t_len, H as i32, I as i32)?;
+                k.linear(s, self.d_act.ptr, lw.down_w.ptr, self.d_delta.ptr, sk, t_len, H as i32, I as i32)?;
                 has_delta = true;
             }
 
@@ -713,21 +765,7 @@ impl DecideEngine {
                 }
             }
             if !local_pos.is_empty() {
-                // First flush last layer's residual add into d_h (using d_norm as throwaway)
-                {
-                    let mut hp = self.d_h.ptr;
-                    let mut dp = self.d_delta.ptr;
-                    let mut nw = self.final_norm_w.ptr;
-                    let mut no = self.d_norm.ptr;
-                    let mut tl = t_len;
-                    let mut ep = self.eps;
-                    let mut params = [
-                        &mut hp as *mut _ as *mut c_void, &mut dp as *mut _ as *mut c_void,
-                        &mut nw as *mut _ as *mut c_void, &mut no as *mut _ as *mut c_void,
-                        &mut tl as *mut _ as *mut c_void, &mut ep as *mut _ as *mut c_void,
-                    ];
-                    unsafe { k.res_gemma_norm.launch((t_len as u32, 1, 1), (256, 1, 1), 32, s, &mut params)?; }
-                }
+                // Fuse final residual (d_h + d_delta) + GemmaRMSNorm ONLY on the gathered question slots!
                 let mut off = 0usize;
                 while off < local_pos.len() {
                     let take = (local_pos.len() - off).min(MAX_Q_SLOTS);
@@ -736,15 +774,18 @@ impl DecideEngine {
                     self.d_slot_pos.copy_from_host_async(&local_pos[off..off + take], s)?;
                     {
                         let mut hp = self.d_h.ptr;
+                        let mut dp = self.d_delta.ptr;
                         let mut sp_p = self.d_slot_pos.ptr;
                         let mut nw = self.final_norm_w.ptr;
                         let mut outp = self.d_slot_h.ptr;
                         let mut qn = nq;
+                        let mut tl = t_len;
                         let mut ep = self.eps;
                         let mut params = [
-                            &mut hp as *mut _ as *mut c_void, &mut sp_p as *mut _ as *mut c_void,
-                            &mut nw as *mut _ as *mut c_void, &mut outp as *mut _ as *mut c_void,
-                            &mut qn as *mut _ as *mut c_void, &mut ep as *mut _ as *mut c_void,
+                            &mut hp as *mut _ as *mut c_void, &mut dp as *mut _ as *mut c_void,
+                            &mut sp_p as *mut _ as *mut c_void, &mut nw as *mut _ as *mut c_void,
+                            &mut outp as *mut _ as *mut c_void, &mut qn as *mut _ as *mut c_void,
+                            &mut tl as *mut _ as *mut c_void, &mut ep as *mut _ as *mut c_void,
                         ];
                         unsafe { k.gather_norm.launch((nq as u32, 1, 1), (256, 1, 1), 32, s, &mut params)?; }
                     }
@@ -759,7 +800,8 @@ impl DecideEngine {
                             &mut lgp as *mut _ as *mut c_void, &mut qn as *mut _ as *mut c_void,
                             &mut c_n as *mut _ as *mut c_void,
                         ];
-                        unsafe { k.classify.launch((nc as u32, nq as u32, 1), (256, 1, 1), 32, s, &mut params)?; }
+                        let gx = ((nc as u32) + 7) / 8;
+                        unsafe { k.classify.launch((gx, nq as u32, 1), (256, 1, 1), 0, s, &mut params)?; }
                     }
                     let mut flat = vec![0.0f32; take * self.num_cls];
                     self.d_logits.copy_to_host_async(&mut flat, s)?;
@@ -788,7 +830,9 @@ struct AppState {
 }
 
 fn add_identity_headers(hdrs: &mut HeaderMap, model_dir: &str) {
-    let _ = hdrs.insert("x-hindsight-decision-model", HeaderValue::from_str(model_dir).unwrap());
+    if let Ok(hv) = HeaderValue::from_str(model_dir) {
+        let _ = hdrs.insert("x-hindsight-decision-model", hv);
+    }
     let _ = hdrs.insert("x-hindsight-decision-plugin-version", HeaderValue::from_static("0.6.0-catrt-rs"));
 }
 
@@ -850,43 +894,47 @@ async fn systemone(State(st): State<Arc<AppState>>, headers: HeaderMap, body_byt
         add_identity_headers(r.headers_mut(), &st.model_dir);
         return r;
     }
-    let val = match ordered_json::parse_ordered_json(&body_bytes) {
-        Ok(v) => v,
-        Err(_) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": "the body is not valid JSON"}))).into_response();
-        }
-    };
-    let rendered = match st.tok.render_request(&val, st.max_request_tokens) {
-        Ok(r) => r,
-        Err(RenderError::ContextOverflow(msg)) => {
-            let mut r = (StatusCode::BAD_REQUEST, Json(json!({"detail": {"error_type": "max_tokens_exceeded", "msg": msg}}))).into_response();
-            add_identity_headers(r.headers_mut(), &st.model_dir);
-            return r;
-        }
-        Err(RenderError::Unanswerable(msg)) => {
-            let mut r = (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": [{"loc": ["body"], "msg": msg, "type": "value_error"}]}))).into_response();
-            add_identity_headers(r.headers_mut(), &st.model_dir);
-            return r;
-        }
-        Err(RenderError::BadRequest(msg)) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
-        }
-    };
-    let slots: Vec<usize> = rendered.questions.iter().map(|q| q.slot).collect();
-    let ids = rendered.ids.clone();
     let st2 = st.clone();
-    let rows = tokio::task::spawn_blocking(move || {
-        let mut eng = st2.engine.lock().unwrap();
-        eng.classify_slots(&ids, &slots)
+    let res = tokio::task::spawn_blocking(move || -> Result<Response, Response> {
+        let val = ordered_json::parse_ordered_json(&body_bytes).map_err(|_| {
+            (StatusCode::BAD_REQUEST, Json(json!({"error": "the body is not valid JSON"}))).into_response()
+        })?;
+        let rendered = match st2.tok.render_request(&val, st2.max_request_tokens) {
+            Ok(r) => r,
+            Err(RenderError::ContextOverflow(msg)) => {
+                let mut r = (StatusCode::BAD_REQUEST, Json(json!({"detail": {"error_type": "max_tokens_exceeded", "msg": msg}}))).into_response();
+                add_identity_headers(r.headers_mut(), &st2.model_dir);
+                return Err(r);
+            }
+            Err(RenderError::Unanswerable(msg)) => {
+                let mut r = (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": [{"loc": ["body"], "msg": msg, "type": "value_error"}]}))).into_response();
+                add_identity_headers(r.headers_mut(), &st2.model_dir);
+                return Err(r);
+            }
+            Err(RenderError::BadRequest(msg)) => {
+                return Err((StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response());
+            }
+        };
+        let slots: Vec<usize> = rendered.questions.iter().map(|q| q.slot).collect();
+        let mut eng = st2.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = eng.classify_slots(&rendered.ids, &slots).map_err(|e| {
+            let mut r = (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response();
+            add_identity_headers(r.headers_mut(), &st2.model_dir);
+            r
+        })?;
+        let mut resp = Json(build_response(&rendered, &rows)).into_response();
+        add_identity_headers(resp.headers_mut(), &st2.model_dir);
+        Ok(resp)
     })
     .await;
-    let mut resp = match rows {
-        Ok(Ok(r)) => Json(build_response(&rendered, &r)).into_response(),
-        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
-    };
-    add_identity_headers(resp.headers_mut(), &st.model_dir);
-    resp
+    match res {
+        Ok(Ok(resp)) | Ok(Err(resp)) => resp,
+        Err(e) => {
+            let mut resp = (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response();
+            add_identity_headers(resp.headers_mut(), &st.model_dir);
+            resp
+        }
+    }
 }
 
 fn parse_args() -> HashMap<String, String> {
@@ -924,7 +972,7 @@ async fn main() {
     if let Some(dump_path) = args.get("dump-tokens") {
         let raw = std::fs::read(dump_path).expect("read dump json");
         let val = ordered_json::parse_ordered_json(&raw).expect("parse dump json");
-        let r = match tok.render_request(&val, MAX_REQUEST_TOKENS_DEFAULT) {
+        let r = match tok.render_request(&val, DEFAULT_MAX_KV) {
             Ok(x) => x,
             Err(RenderError::ContextOverflow(m) | RenderError::Unanswerable(m) | RenderError::BadRequest(m)) => panic!("{m}"),
         };
@@ -940,17 +988,34 @@ async fn main() {
     let cubin = args
         .get("cubin")
         .cloned()
-        .unwrap_or_else(|| "/opt/serve/catrt-rs/bin/catrt_kernels_sm70.cubin".into());
+        .unwrap_or_else(|| {
+            for cand in [
+                "/dev/shm/catrt-rs-cubin/catrt_kernels_sm70.cubin",
+                "/opt/serve/catrt-rs/bin/catrt_kernels_sm70.cubin",
+                "bin/catrt_kernels_sm70.cubin",
+            ] {
+                if Path::new(cand).exists() {
+                    return cand.into();
+                }
+            }
+            "/opt/serve/catrt-rs/bin/catrt_kernels_sm70.cubin".into()
+        });
     let gpu: i32 = args.get("gpu").and_then(|s| s.parse().ok()).unwrap_or(0);
     let host = args.get("host").cloned().unwrap_or_else(|| "0.0.0.0".into());
     let port: u16 = args.get("port").and_then(|s| s.parse().ok()).unwrap_or(8022);
     let api_key = args.get("api-key").cloned().filter(|s| !s.is_empty());
+    let max_kv_tokens: usize = args
+        .get("max-kv-tokens")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_MAX_KV)
+        .max(MAX_CHUNK);
     let max_request_tokens: usize = args
         .get("max-request-tokens")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(MAX_REQUEST_TOKENS_DEFAULT);
+        .unwrap_or(max_kv_tokens)
+        .min(max_kv_tokens);
 
-    let eng = DecideEngine::load(&model_dir, &cubin, gpu, &tok.classifier_ids)
+    let eng = DecideEngine::load(&model_dir, &cubin, gpu, &tok.classifier_ids, max_kv_tokens)
         .expect("load DecideEngine");
     let st = Arc::new(AppState {
         engine: Mutex::new(eng),

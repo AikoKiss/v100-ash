@@ -302,12 +302,12 @@ pub unsafe extern "ptx-kernel" fn gdn_chunk_prep_ap_sm70_f16(
     let lane = tid & 31;
 
     let chunk_off = chunk_idx * 64;
-    if chunk_off >= t_len {
+    if chunk_off >= t_len || hk_local <= 0 || hv_local <= 0 {
         return;
     }
     let chunk_len = if t_len - chunk_off < 64 { t_len - chunk_off } else { 64 };
     let tu = t_len as usize;
-    let gqa = hv_local / hk_local;
+    let gqa = ((hv_local as u32) / (hk_local as u32)) as i32;
     let vh_start = kh * gqa;
     let kh_tok_base = (kh as usize) * tu + (chunk_off as usize);
 
@@ -607,7 +607,7 @@ pub unsafe extern "ptx-kernel" fn gdn_chunk_prep_ap_sm70_f16(
 
 /// Kernel 3: Single-slice 64-CTA (Hv=16 x 4 slices of 32 V-cols) software-pipelined
 /// Volta HMMA.884 inter-chunk recurrence (`StateVK = true`, ZERO K transpose via MMA_884_CR!).
-/// Grid: (Hv * 4, 1, 1), Block: (256, 1, 1), smem: 61056 bytes (call `set_max_dynamic_smem(61056)` once!).
+/// Grid: (Hv * 4, 1, 1), Block: (256, 1, 1), smem: 65152 bytes (call `set_max_dynamic_smem(65152)` once!).
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn gdn_chunk_recurrent_sm70_f32(
     q_norm: *const u16,     // [Hk, T, 128] f16
@@ -622,35 +622,39 @@ pub unsafe extern "ptx-kernel" fn gdn_chunk_recurrent_sm70_f32(
     hk_local: i32,
     hv_local: i32,
 ) {
-    // SMEM layout (61056 B <= 64 KiB):
+    // SMEM layout (65152 B <= 96 KiB, zero bank conflicts on s_h/s_v/s_vd with stride 40 f16 = 80 B!):
     //   s_k[64][136]  f16 = 17408 B @ 0
     //   s_q[64][136]  f16 = 17408 B @ 17408
     //   s_ap[64][72]  f16 =  9216 B @ 34816
-    //   s_h[128][32]  f16 =  8192 B @ 44032
-    //   s_v[64][32]   f16 =  4096 B @ 52224
-    //   s_vd[64][32]  f16 =  4096 B @ 56320
-    //   s_gexp[64]    f32 =   256 B @ 60416
-    //   s_grev[64]    f32 =   256 B @ 60672
-    //   warp_max[8][4]f32 =   128 B @ 60928
+    //   s_h[128][40]  f16 = 10240 B @ 44032
+    //   s_v[64][40]   f16 =  5120 B @ 54272
+    //   s_vd[64][40]  f16 =  5120 B @ 59392
+    //   s_gexp[64]    f32 =   256 B @ 64512
+    //   s_grev[64]    f32 =   256 B @ 64768
+    //   warp_max[8][4]f32 =   128 B @ 65024
     let sm_u8 = dyn_smem_ptr();
     let s_k = sm_u8 as *mut u16;
     let s_q = sm_u8.add(17408) as *mut u16;
     let s_ap = sm_u8.add(34816) as *mut u16;
     let s_h = sm_u8.add(44032) as *mut u16;
-    let s_v = sm_u8.add(52224) as *mut u16;
-    let s_vd = sm_u8.add(56320) as *mut u16;
-    let s_gexp = sm_u8.add(60416) as *mut f32;
-    let s_grev = sm_u8.add(60672) as *mut f32;
-    let warp_max = sm_u8.add(60928) as *mut f32;
+    let s_v = sm_u8.add(54272) as *mut u16;
+    let s_vd = sm_u8.add(59392) as *mut u16;
+    let s_gexp = sm_u8.add(64512) as *mut f32;
+    let s_grev = sm_u8.add(64768) as *mut f32;
+    let warp_max = sm_u8.add(65024) as *mut f32;
 
-    if t_len <= 0 {
+    if t_len <= 0 || hk_local <= 0 || hv_local <= 0 {
         return;
     }
 
     let cta_id = ctaid_x() as usize;
     let vh = cta_id >> 2;
     let col_start = (cta_id & 3) * 32;
-    let kh = vh / ((hv_local / hk_local) as usize);
+    let gqa_u = ((hv_local as u32) / (hk_local as u32)) as usize;
+    if gqa_u == 0 {
+        return;
+    }
+    let kh = vh / gqa_u;
     let tu = t_len as usize;
 
     let tid = tid_x() as usize;
@@ -692,10 +696,10 @@ pub unsafe extern "ptx-kernel" fn gdn_chunk_recurrent_sm70_f32(
     }
 
     // Explicit scalar prefetch registers (NO arrays -> 0 bytes stack frame!)
-    let mut kv0 = [0u32; 4]; let mut kv1 = [0u32; 4]; let mut kv2 = [0u32; 4]; let mut kv3 = [0u32; 4];
-    let mut qv0 = [0u32; 4]; let mut qv1 = [0u32; 4]; let mut qv2 = [0u32; 4]; let mut qv3 = [0u32; 4];
-    let mut av0 = [0u32; 4]; let mut av1 = [0u32; 4];
-    let mut vv = [0u32; 4];
+    let mut kv0: [u32; 4]; let mut kv1: [u32; 4]; let mut kv2: [u32; 4]; let mut kv3: [u32; 4];
+    let mut qv0: [u32; 4]; let mut qv1: [u32; 4]; let mut qv2: [u32; 4]; let mut qv3: [u32; 4];
+    let mut av0: [u32; 4]; let mut av1: [u32; 4];
+    let mut vv: [u32; 4];
     let mut g0_pre = 0.0f32;
     let mut g1_pre = 0.0f32;
 
@@ -793,10 +797,10 @@ pub unsafe extern "ptx-kernel" fn gdn_chunk_recurrent_sm70_f32(
         st_qk!(3, kv3, qv3);
         st_u4_gen(s_ap.add((tid >> 3) * 72 + (tid & 7) * 8) as *mut u32, av0);
         st_u4_gen(s_ap.add(((tid + 256) >> 3) * 72 + ((tid + 256) & 7) * 8) as *mut u32, av1);
-        st_u4_gen(s_v.add((tid >> 2) * 32 + (tid & 3) * 8) as *mut u32, vv);
+        st_u4_gen(s_v.add((tid >> 2) * 40 + (tid & 3) * 8) as *mut u32, vv);
         if cta_has_h {
-            h0.store_scaled_half_smem(s_h, 32, warp * 16, r_off, r_off + 2, c_b, inv_sc);
-            h1.store_scaled_half_smem(s_h, 32, warp * 16 + 8, r_off, r_off + 2, c_b, inv_sc);
+            h0.store_scaled_half_smem(s_h, 40, warp * 16, r_off, r_off + 2, c_b, inv_sc);
+            h1.store_scaled_half_smem(s_h, 40, warp * 16 + 8, r_off, r_off + 2, c_b, inv_sc);
         }
         bar_sync(); // Barrier #1
 
@@ -812,8 +816,8 @@ pub unsafe extern "ptx-kernel" fn gdn_chunk_recurrent_sm70_f32(
             let mut k_off = 0usize;
             while k_off < 128 {
                 let ka = *(s_k.add((sb + mma_row) * 136 + k_off) as *const [u32; 4]);
-                let hb0 = *(s_h.add((k_off + vk) * 32 + vn_col) as *const [u32; 2]);
-                let hb1 = *(s_h.add((k_off + 4 + vk) * 32 + vn_col) as *const [u32; 2]);
+                let hb0 = *(s_h.add((k_off + vk) * 40 + vn_col) as *const [u32; 2]);
+                let hb1 = *(s_h.add((k_off + 4 + vk) * 40 + vn_col) as *const [u32; 2]);
                 u0.mma_rr(ka[0], ka[1], hb0[0], hb0[1]);
                 u1.mma_rr(ka[2], ka[3], hb1[0], hb1[1]);
                 k_off += 8;
@@ -822,14 +826,14 @@ pub unsafe extern "ptx-kernel" fn gdn_chunk_recurrent_sm70_f32(
             if s_sc > 0.0 {
                 let ge0 = *s_gexp.add(sr0) * s_sc;
                 let ge2 = *s_gexp.add(sr2) * s_sc;
-                let (v0, v1) = cvt_f16x2_to_f32x2(*(s_v.add(sr0 * 32 + c_b) as *const u32));
-                let (v2, v3) = cvt_f16x2_to_f32x2(*(s_v.add(sr2 * 32 + c_b) as *const u32));
-                let (v4, v5) = cvt_f16x2_to_f32x2(*(s_v.add(sr0 * 32 + c_b + 4) as *const u32));
-                let (v6, v7) = cvt_f16x2_to_f32x2(*(s_v.add(sr2 * 32 + c_b + 4) as *const u32));
-                *(s_v.add(sr0 * 32 + c_b) as *mut u32) = clamp_f2h2(v0 - ge0 * u0.v0, v1 - ge0 * u0.v1);
-                *(s_v.add(sr2 * 32 + c_b) as *mut u32) = clamp_f2h2(v2 - ge2 * u0.v2, v3 - ge2 * u0.v3);
-                *(s_v.add(sr0 * 32 + c_b + 4) as *mut u32) = clamp_f2h2(v4 - ge0 * u0.v4, v5 - ge0 * u0.v5);
-                *(s_v.add(sr2 * 32 + c_b + 4) as *mut u32) = clamp_f2h2(v6 - ge2 * u0.v6, v7 - ge2 * u0.v7);
+                let (v0, v1) = cvt_f16x2_to_f32x2(*(s_v.add(sr0 * 40 + c_b) as *const u32));
+                let (v2, v3) = cvt_f16x2_to_f32x2(*(s_v.add(sr2 * 40 + c_b) as *const u32));
+                let (v4, v5) = cvt_f16x2_to_f32x2(*(s_v.add(sr0 * 40 + c_b + 4) as *const u32));
+                let (v6, v7) = cvt_f16x2_to_f32x2(*(s_v.add(sr2 * 40 + c_b + 4) as *const u32));
+                *(s_v.add(sr0 * 40 + c_b) as *mut u32) = clamp_f2h2(v0 - ge0 * u0.v0, v1 - ge0 * u0.v1);
+                *(s_v.add(sr2 * 40 + c_b) as *mut u32) = clamp_f2h2(v2 - ge2 * u0.v2, v3 - ge2 * u0.v3);
+                *(s_v.add(sr0 * 40 + c_b + 4) as *mut u32) = clamp_f2h2(v4 - ge0 * u0.v4, v5 - ge0 * u0.v5);
+                *(s_v.add(sr2 * 40 + c_b + 4) as *mut u32) = clamp_f2h2(v6 - ge2 * u0.v6, v7 - ge2 * u0.v7);
             }
             bar_sync(); // Barrier #2 (CTA-uniform!)
         }
@@ -840,8 +844,8 @@ pub unsafe extern "ptx-kernel" fn gdn_chunk_recurrent_sm70_f32(
         let mut k_off = 0usize;
         while k_off < 64 {
             let aa = *(s_ap.add((sb + mma_row) * 72 + k_off) as *const [u32; 4]);
-            let ub0 = *(s_v.add((k_off + vk) * 32 + vn_col) as *const [u32; 2]);
-            let ub1 = *(s_v.add((k_off + 4 + vk) * 32 + vn_col) as *const [u32; 2]);
+            let ub0 = *(s_v.add((k_off + vk) * 40 + vn_col) as *const [u32; 2]);
+            let ub1 = *(s_v.add((k_off + 4 + vk) * 40 + vn_col) as *const [u32; 2]);
             vd0.mma_rr(aa[0], aa[1], ub0[0], ub0[1]);
             vd1.mma_rr(aa[2], aa[3], ub1[0], ub1[1]);
             k_off += 8;
@@ -851,14 +855,14 @@ pub unsafe extern "ptx-kernel" fn gdn_chunk_recurrent_sm70_f32(
         {
             let grv0 = *s_grev.add(sr0);
             let grv2 = *s_grev.add(sr2);
-            *(s_vd.add(sr0 * 32 + c_b) as *mut u32) = clamp_f2h2(vd0.v0, vd0.v1);
-            *(s_vd.add(sr2 * 32 + c_b) as *mut u32) = clamp_f2h2(vd0.v2, vd0.v3);
-            *(s_vd.add(sr0 * 32 + c_b + 4) as *mut u32) = clamp_f2h2(vd0.v4, vd0.v5);
-            *(s_vd.add(sr2 * 32 + c_b + 4) as *mut u32) = clamp_f2h2(vd0.v6, vd0.v7);
-            *(s_v.add(sr0 * 32 + c_b) as *mut u32) = clamp_f2h2(vd0.v0 * grv0, vd0.v1 * grv0);
-            *(s_v.add(sr2 * 32 + c_b) as *mut u32) = clamp_f2h2(vd0.v2 * grv2, vd0.v3 * grv2);
-            *(s_v.add(sr0 * 32 + c_b + 4) as *mut u32) = clamp_f2h2(vd0.v4 * grv0, vd0.v5 * grv0);
-            *(s_v.add(sr2 * 32 + c_b + 4) as *mut u32) = clamp_f2h2(vd0.v6 * grv2, vd0.v7 * grv2);
+            *(s_vd.add(sr0 * 40 + c_b) as *mut u32) = clamp_f2h2(vd0.v0, vd0.v1);
+            *(s_vd.add(sr2 * 40 + c_b) as *mut u32) = clamp_f2h2(vd0.v2, vd0.v3);
+            *(s_vd.add(sr0 * 40 + c_b + 4) as *mut u32) = clamp_f2h2(vd0.v4, vd0.v5);
+            *(s_vd.add(sr2 * 40 + c_b + 4) as *mut u32) = clamp_f2h2(vd0.v6, vd0.v7);
+            *(s_v.add(sr0 * 40 + c_b) as *mut u32) = clamp_f2h2(vd0.v0 * grv0, vd0.v1 * grv0);
+            *(s_v.add(sr2 * 40 + c_b) as *mut u32) = clamp_f2h2(vd0.v2 * grv2, vd0.v3 * grv2);
+            *(s_v.add(sr0 * 40 + c_b + 4) as *mut u32) = clamp_f2h2(vd0.v4 * grv0, vd0.v5 * grv0);
+            *(s_v.add(sr2 * 40 + c_b + 4) as *mut u32) = clamp_f2h2(vd0.v6 * grv2, vd0.v7 * grv2);
             st_u4_gen(s_ap.add(pr0 * 72 + pc0) as *mut u32, p_pre0);
             st_u4_gen(s_ap.add(pr1 * 72 + pc1) as *mut u32, p_pre1);
         }
@@ -878,8 +882,8 @@ pub unsafe extern "ptx-kernel" fn gdn_chunk_recurrent_sm70_f32(
             let mut k_off = 0usize;
             while k_off < 128 {
                 let qa = *(s_q.add((sb + mma_row) * 136 + k_off) as *const [u32; 4]);
-                let hb0 = *(s_h.add((k_off + vk) * 32 + vn_col) as *const [u32; 2]);
-                let hb1 = *(s_h.add((k_off + 4 + vk) * 32 + vn_col) as *const [u32; 2]);
+                let hb0 = *(s_h.add((k_off + vk) * 40 + vn_col) as *const [u32; 2]);
+                let hb1 = *(s_h.add((k_off + 4 + vk) * 40 + vn_col) as *const [u32; 2]);
                 o_acc.mma_rr(qa[0], qa[1], hb0[0], hb0[1]);
                 o_acc1.mma_rr(qa[2], qa[3], hb1[0], hb1[1]);
                 k_off += 8;
@@ -895,8 +899,8 @@ pub unsafe extern "ptx-kernel" fn gdn_chunk_recurrent_sm70_f32(
             let mut k_off = 0usize;
             while k_off < 64 {
                 let pa = *(s_ap.add((sb + mma_row) * 72 + k_off) as *const [u32; 4]);
-                let vdb0 = *(s_vd.add((k_off + vk) * 32 + vn_col) as *const [u32; 2]);
-                let vdb1 = *(s_vd.add((k_off + 4 + vk) * 32 + vn_col) as *const [u32; 2]);
+                let vdb0 = *(s_vd.add((k_off + vk) * 40 + vn_col) as *const [u32; 2]);
+                let vdb1 = *(s_vd.add((k_off + 4 + vk) * 40 + vn_col) as *const [u32; 2]);
                 o_acc.mma_rr(pa[0], pa[1], vdb0[0], vdb0[1]);
                 o_p1.mma_rr(pa[2], pa[3], vdb1[0], vdb1[1]);
                 k_off += 8;
@@ -923,7 +927,7 @@ pub unsafe extern "ptx-kernel" fn gdn_chunk_recurrent_sm70_f32(
         {
             let mut k_off = 0usize;
             while k_off < 64 {
-                let vnb = *(s_v.add((k_off + vk) * 32 + vn_col) as *const [u32; 2]);
+                let vnb = *(s_v.add((k_off + vk) * 40 + vn_col) as *const [u32; 2]);
                 let ka0 = *(s_k.add((k_off + vk) * 136 + kb0) as *const [u32; 2]);
                 let ka1 = *(s_k.add((k_off + vk) * 136 + kb1) as *const [u32; 2]);
                 h0.mma_cr(ka0[0], ka0[1], vnb[0], vnb[1]);

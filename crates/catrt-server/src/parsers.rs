@@ -124,15 +124,17 @@ fn parse_single_xml_call(body: &str) -> Option<OpenAiToolCall> {
         let val_start = p_abs + p_gt + 1;
         let Some(v_end_rel) = params_body[val_start..].find("</parameter>") else { break };
         let raw_val = &params_body[val_start..val_start + v_end_rel];
-        // Strip single leading/trailing newline added by template
-        let val_trimmed = raw_val
-            .strip_prefix('\n')
-            .unwrap_or(raw_val)
-            .strip_suffix('\n')
-            .unwrap_or(raw_val)
-            .trim();
-        let json_val = serde_json::from_str::<JsonValue>(val_trimmed)
-            .unwrap_or_else(|_| JsonValue::String(val_trimmed.to_string()));
+        // Strip single optional leading/trailing newline added by XML template while preserving indentation!
+        let s1 = raw_val
+            .strip_prefix("\r\n")
+            .or_else(|| raw_val.strip_prefix('\n'))
+            .unwrap_or(raw_val);
+        let val_stripped = s1
+            .strip_suffix("\r\n")
+            .or_else(|| s1.strip_suffix('\n'))
+            .unwrap_or(s1);
+        let json_val = serde_json::from_str::<JsonValue>(val_stripped.trim())
+            .unwrap_or_else(|_| JsonValue::String(val_stripped.to_string()));
         args_map.insert(key, json_val);
         pcur = val_start + v_end_rel + "</parameter>".len();
     }
@@ -149,12 +151,17 @@ fn parse_single_xml_call(body: &str) -> Option<OpenAiToolCall> {
 /// Incremental streaming splitter for `<think>...</think>` reasoning vs normal content.
 pub struct StreamThinkSplitter {
     in_think: bool,
+    strip_leading_newlines: bool,
     buf: String,
 }
 
 impl StreamThinkSplitter {
     pub fn new(prompt_opened_think: bool) -> Self {
-        Self { in_think: prompt_opened_think, buf: String::new() }
+        Self {
+            in_think: prompt_opened_think,
+            strip_leading_newlines: false,
+            buf: String::new(),
+        }
     }
 
     /// Push a newly decoded text chunk, returning `(reasoning_delta, content_delta)`.
@@ -167,9 +174,9 @@ impl StreamThinkSplitter {
             if self.in_think {
                 if let Some(idx) = self.buf.find("</think>") {
                     r_out.push_str(&self.buf[..idx]);
-                    let rest = self.buf[idx + "</think>".len()..].trim_start_matches(['\r', '\n']).to_string();
-                    self.buf = rest;
+                    self.buf.drain(..idx + "</think>".len());
                     self.in_think = false;
+                    self.strip_leading_newlines = true;
                 } else {
                     // Hold back a potential partial `</think>` suffix
                     let hold = partial_tag_len(&self.buf, "</think>");
@@ -180,24 +187,43 @@ impl StreamThinkSplitter {
                     }
                     break;
                 }
-            } else if let Some(idx) = self.buf.find("<think>") {
-                c_out.push_str(&self.buf[..idx]);
-                self.buf.drain(..idx + "<think>".len());
-                self.in_think = true;
             } else {
-                let hold = partial_tag_len(&self.buf, "<think>");
-                let emit = self.buf.len() - hold;
-                if emit > 0 {
-                    c_out.push_str(&self.buf[..emit]);
-                    self.buf.drain(..emit);
+                if self.strip_leading_newlines {
+                    let trimmed_len = self.buf.len() - self.buf.trim_start_matches(['\r', '\n']).len();
+                    if trimmed_len > 0 {
+                        self.buf.drain(..trimmed_len);
+                    }
+                    if self.buf.is_empty() {
+                        break;
+                    }
+                    self.strip_leading_newlines = false;
                 }
-                break;
+                if let Some(idx) = self.buf.find("<think>") {
+                    c_out.push_str(&self.buf[..idx]);
+                    self.buf.drain(..idx + "<think>".len());
+                    self.in_think = true;
+                } else {
+                    let hold = partial_tag_len(&self.buf, "<think>");
+                    let emit = self.buf.len() - hold;
+                    if emit > 0 {
+                        c_out.push_str(&self.buf[..emit]);
+                        self.buf.drain(..emit);
+                    }
+                    break;
+                }
             }
         }
         (r_out, c_out)
     }
 
     pub fn flush(&mut self) -> (String, String) {
+        if !self.in_think && self.strip_leading_newlines {
+            let trimmed_len = self.buf.len() - self.buf.trim_start_matches(['\r', '\n']).len();
+            if trimmed_len > 0 {
+                self.buf.drain(..trimmed_len);
+            }
+            self.strip_leading_newlines = false;
+        }
         let rem = std::mem::take(&mut self.buf);
         if self.in_think { (rem, String::new()) } else { (String::new(), rem) }
     }

@@ -64,6 +64,7 @@ pub struct QsaWeights {
     pub o_proj_w: DeviceBuf,     // [2048, 2048] f16
     pub o_proj_packed: DeviceBuf,// [128, 128, 16, 16] f16
     pub idx_qk_w: DeviceBuf,     // [640, 2048] f16 (replicated)
+    pub idx_qk_packed: DeviceBuf,// [40, 128, 16, 16] f16 (HMMA M8 packed)
     pub idx_q_norm_w: DeviceBuf, // [128] f16
     pub idx_k_norm_w: DeviceBuf, // [128] f16
     pub k_scale: f32,
@@ -258,6 +259,7 @@ pub fn load_qwen4_rank(
                 o_proj_w: upload(&slice_cols_f16(&o_full, H_DIM, 4096, rank * 2048, (rank + 1) * 2048))?,
                 o_proj_packed: DeviceBuf::alloc(H_DIM * H_DIM * 2)?,
                 idx_qk_w: upload(&iqk)?,
+                idx_qk_packed: DeviceBuf::alloc(640 * H_DIM * 2)?,
                 idx_q_norm_w: upload(&iqnw)?,
                 idx_k_norm_w: upload(&iknw)?,
                 k_scale: ks[0],
@@ -319,28 +321,28 @@ pub fn load_qwen4_rank(
         let r0 = rank * I_LOCAL;
         let packed: Vec<_> = (0..NUM_EXPERTS)
             .into_par_iter()
-            .map(|e| {
+            .map(|e| -> Result<_, String> {
                 let ep = format!("{mp}.experts.{e}");
-                let (_, gc_all) = sf.bytes(&format!("{ep}.gate_proj.weight")).unwrap();
-                let (_, gs_all) = sf.bytes(&format!("{ep}.gate_proj.weight_scale")).unwrap();
-                let (_, g2_all) = sf.bytes(&format!("{ep}.gate_proj.weight_scale_2")).unwrap();
-                let g2 = f32::from_le_bytes(g2_all.try_into().unwrap());
+                let (_, gc_all) = sf.bytes(&format!("{ep}.gate_proj.weight"))?;
+                let (_, gs_all) = sf.bytes(&format!("{ep}.gate_proj.weight_scale"))?;
+                let (_, g2_all) = sf.bytes(&format!("{ep}.gate_proj.weight_scale_2"))?;
+                let g2 = f32::from_le_bytes(g2_all.try_into().map_err(|_| format!("{ep}.gate_proj.weight_scale_2 bad len"))?);
                 let gc_s = &gc_all[r0 * (H_DIM / 2)..(r0 + I_LOCAL) * (H_DIM / 2)];
                 let gs_s = &gs_all[r0 * (H_DIM / 16)..(r0 + I_LOCAL) * (H_DIM / 16)];
                 let (pgc, pgs) = pack_nvfp4_qpn2_expert(gc_s, gs_s, g2, I_LOCAL, H_DIM);
 
-                let (_, uc_all) = sf.bytes(&format!("{ep}.up_proj.weight")).unwrap();
-                let (_, us_all) = sf.bytes(&format!("{ep}.up_proj.weight_scale")).unwrap();
-                let (_, u2_all) = sf.bytes(&format!("{ep}.up_proj.weight_scale_2")).unwrap();
-                let u2 = f32::from_le_bytes(u2_all.try_into().unwrap());
+                let (_, uc_all) = sf.bytes(&format!("{ep}.up_proj.weight"))?;
+                let (_, us_all) = sf.bytes(&format!("{ep}.up_proj.weight_scale"))?;
+                let (_, u2_all) = sf.bytes(&format!("{ep}.up_proj.weight_scale_2"))?;
+                let u2 = f32::from_le_bytes(u2_all.try_into().map_err(|_| format!("{ep}.up_proj.weight_scale_2 bad len"))?);
                 let uc_s = &uc_all[r0 * (H_DIM / 2)..(r0 + I_LOCAL) * (H_DIM / 2)];
                 let us_s = &us_all[r0 * (H_DIM / 16)..(r0 + I_LOCAL) * (H_DIM / 16)];
                 let (puc, pus) = pack_nvfp4_qpn2_expert(uc_s, us_s, u2, I_LOCAL, H_DIM);
 
-                let (_, dc_all) = sf.bytes(&format!("{ep}.down_proj.weight")).unwrap();
-                let (_, ds_all) = sf.bytes(&format!("{ep}.down_proj.weight_scale")).unwrap();
-                let (_, d2_all) = sf.bytes(&format!("{ep}.down_proj.weight_scale_2")).unwrap();
-                let d2 = f32::from_le_bytes(d2_all.try_into().unwrap());
+                let (_, dc_all) = sf.bytes(&format!("{ep}.down_proj.weight"))?;
+                let (_, ds_all) = sf.bytes(&format!("{ep}.down_proj.weight_scale"))?;
+                let (_, d2_all) = sf.bytes(&format!("{ep}.down_proj.weight_scale_2"))?;
+                let d2 = f32::from_le_bytes(d2_all.try_into().map_err(|_| format!("{ep}.down_proj.weight_scale_2 bad len"))?);
                 // Slice columns r0..r0+256 of down_proj [2048, 512]
                 let mut dc_s = Vec::with_capacity(H_DIM * (I_LOCAL / 2));
                 let mut ds_s = Vec::with_capacity(H_DIM * (I_LOCAL / 16));
@@ -351,9 +353,9 @@ pub fn load_qwen4_rank(
                     ds_s.extend_from_slice(&ds_all[row * 32 + sb0..row * 32 + sb0 + I_LOCAL / 16]);
                 }
                 let (pdc, pds) = pack_nvfp4_qpn2_expert(&dc_s, &ds_s, d2, H_DIM, I_LOCAL);
-                (pgc, pgs, puc, pus, pdc, pds)
+                Ok((pgc, pgs, puc, pus, pdc, pds))
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
 
         let mut g_codes = Vec::with_capacity(NUM_EXPERTS * I_LOCAL * (H_DIM / 2));
         let mut g_scales = Vec::with_capacity(NUM_EXPERTS * I_LOCAL * (H_DIM / 16));
@@ -414,7 +416,7 @@ pub fn load_ple_uva_table(model_dir: &str) -> Result<PinnedBuf<u16>, String> {
     let dim = 128usize;
     let total_elems = num_shards * rows_per_shard * dim;
     eprintln!("[PLE] allocating {:.2} GiB pinned UVA host RAM...", (total_elems * 2) as f64 / (1024.0*1024.0*1024.0));
-    let mut buf = PinnedBuf::<u16>::alloc(total_elems)?;
+    let buf = PinnedBuf::<u16>::alloc(total_elems)?;
 
     let mut ckpt = ShardedCheckpoint::open_dir(model_dir)?;
     let shard_files: Vec<String> = (1..=11).map(|i| format!("ple-bf16-{i:05}.safetensors")).collect();

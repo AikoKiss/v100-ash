@@ -111,12 +111,12 @@ pub unsafe extern "ptx-kernel" fn gdn_conv1d_silu_f16(
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn gdn_delta_rule_gated_norm_f16(
     qkv: *const u16,         // [num_seqs, T, (2*Hk + Hv)*128] f16 (post-conv1d+SiLU)
-    z: *const u16,           // [num_seqs, T, Hv*128] f16
+    _z: *const u16,          // [num_seqs, T, Hv*128] f16 (applied in gdn_rmsnorm_gated_inplace_f16)
     a_proj: *const u16,      // [num_seqs, T, Hv] f16
     b_proj: *const u16,      // [num_seqs, T, Hv] f16
     a_log: *const f32,       // [Hv] f32
     dt_bias: *const f32,     // [Hv] f32
-    norm_w: *const u16,      // [128] f16 (standard RMSNorm weight!)
+    _norm_w: *const u16,     // [128] f16 (applied in gdn_rmsnorm_gated_inplace_f16)
     ssm_state_io: *mut f32,  // [num_seqs, Hv, 128, 128] f32
     ssm_snap_out: *mut f32,  // optional per-token snapshot (or null)
     out: *mut u16,           // [num_seqs, T, Hv*128] f16
@@ -135,6 +135,9 @@ pub unsafe extern "ptx-kernel" fn gdn_delta_rule_gated_norm_f16(
     let warp = dk >> 5;
     let lane = dk & 31;
 
+    if hv_local <= 0 || hk_local <= 0 {
+        return;
+    }
     let hv_u = hv_local as usize;
     let hk_u = hk_local as usize;
     let hv = bid >> 4;        // 0..hv_local-1
@@ -162,7 +165,6 @@ pub unsafe extern "ptx-kernel" fn gdn_delta_rule_gated_norm_f16(
     let a_val = *a_log.add(hv);
     let neg_exp_a = -fast_exp(a_val);
     let dt_b = *dt_bias.add(hv);
-    let nw_dk = cvt_f16_to_f32(*norm_w.add(dk));
 
     let t_u = t_len as usize;
     let mut t = 0usize;
@@ -172,8 +174,8 @@ pub unsafe extern "ptx-kernel" fn gdn_delta_rule_gated_norm_f16(
         let k_raw = cvt_f16_to_f32(*qkv_t.add((hk_u + hk) * 128 + dk));
 
         // L2-norm q and k across 128 threads
-        let mut qs = warp_reduce_sum(q_raw * q_raw);
-        let mut ks = warp_reduce_sum(k_raw * k_raw);
+        let qs = warp_reduce_sum(q_raw * q_raw);
+        let ks = warp_reduce_sum(k_raw * k_raw);
         if lane == 0 {
             *s_qk_red.add(warp) = qs;
             *s_qk_red.add(4 + warp) = ks;
@@ -253,7 +255,6 @@ pub unsafe extern "ptx-kernel" fn gdn_delta_rule_gated_norm_f16(
             let o_idx = (seq_batch * t_u + t) * z_stride + hv * 128 + dv0 + dk;
             *out.add(o_idx) = cvt_f32_to_f16(y_dk);
         }
-        let _ = nw_dk;
         t += 1;
     }
 

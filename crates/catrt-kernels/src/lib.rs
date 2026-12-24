@@ -1,5 +1,5 @@
 #![no_std]
-#![feature(abi_ptx, asm_experimental_arch)]
+#![feature(abi_ptx, asm_experimental_arch, stdarch_nvptx)]
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use core::arch::{asm, global_asm};

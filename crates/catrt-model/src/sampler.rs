@@ -219,7 +219,9 @@ fn fast_argmax(
     (best_i, best_v)
 }
 
-/// Convert `f32` to the nearest `f16_order_key` floor for ultra-fast integer cutoff filtering!
+/// Convert `f32` to a guaranteed lower-bound `f16_order_key` floor for lossless integer cutoff filtering!
+/// Guarantees `f16_order_key(h) >= f32_cutoff_key(cutoff)` for EVERY finite binary16 `h` with `lut[h] >= cutoff`
+/// (including negative binary16 subnormals `0x8001..=0x83FF` whose `f16_order_key` spans `-1023..=-1`!).
 #[inline]
 fn f32_cutoff_key(cutoff: f32) -> i32 {
     if !cutoff.is_finite() {
@@ -230,9 +232,13 @@ fn f32_cutoff_key(cutoff: f32) -> i32 {
     let exp = ((bits >> 23) & 0xFF) as i32;
     let mant = bits & 0x7FFFFF;
     let he = exp - 127 + 15;
-    let mag: i32 = if he <= 0 {
-        0
-    } else if he >= 31 {
+    if he <= 0 {
+        // Magnitude is in subnormal/underflow binary16 range [0, 6.1035e-5).
+        // Positive cutoff: keep >= -1 (keeps -0.0 and all positive subnormals/normals).
+        // Negative cutoff: negative subnormals have order keys down to -1023, so keep >= -1024!
+        return if sign == 0 { -1 } else { -0x0400 };
+    }
+    let mag: i32 = if he >= 31 {
         0x7BFF
     } else {
         (he << 10) | ((mant >> 13) as i32)
@@ -284,9 +290,10 @@ fn compute_filtered_probs_inner(
     let has_pen = params.has_penalties();
     let (best_tok, mx) = fast_argmax(r0_f16, r1_f16, params, counts, delta);
 
-    let (lse_opt, top_lp) = if let Some(lp_k) = params.logprobs {
+    let (lse_opt, top_lp) = if let Some(raw_lp_k) = params.logprobs {
+        let lp_k = raw_lp_k.min(20);
         let mut s = 0.0f64;
-        let mut top: Vec<(i32, f32)> = Vec::with_capacity(lp_k.min(20));
+        let mut top: Vec<(i32, f32)> = Vec::with_capacity(lp_k);
         let mut scan_lp = |slice: &[u16], base: usize| {
             for (j, &h) in slice.iter().enumerate() {
                 if !f16_is_finite(h) { continue; }
@@ -324,8 +331,13 @@ fn compute_filtered_probs_inner(
 
     let temp = params.temperature.max(1e-6);
     let inv_t = 1.0 / temp;
-    // Prune strictly below mx - 16 * temp (exp(-16) = 1.1e-7)!
-    let cutoff = mx - 16.0 * temp;
+    // Prune strictly below mx - 16 * temp (exp(-16) = 1.1e-7), widened if min_p > 0 so min_p is never clipped!
+    let span = if params.min_p > 0.0 {
+        (16.0 * temp).max(-params.min_p.max(1e-7).ln() * temp + 1.0)
+    } else {
+        16.0 * temp
+    };
+    let cutoff = mx - span;
     let ckey = f32_cutoff_key(cutoff);
     let mut cands: Vec<(i32, f32)> = Vec::with_capacity(256);
 
@@ -365,10 +377,10 @@ fn compute_filtered_probs_inner(
     }
     if params.top_k > 0 && (params.top_k as usize) < cands.len() {
         let k = params.top_k as usize;
-        cands.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+        cands.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         cands.truncate(k);
     }
-    cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let cmax = cands[0].1;
     let mut sum_p = 0.0f64;
@@ -528,12 +540,13 @@ pub fn sample_from_gpu_cands(
     let temp = params.temperature.max(1e-6);
     let inv_t = 1.0 / temp;
     let mut cw: Vec<(i32, f64)> = Vec::with_capacity(cands_raw.len());
-    let mut z_cands = 0.0f64;
     for &(tok, v) in cands_raw {
         let w = (((v - gmax) * inv_t) as f64).exp();
         cw.push((tok, w));
-        z_cands += w;
     }
+    // Canonical order (descending weight, ascending token ID tie-break) eliminates GPU atomicAdd CTA race non-determinism!
+    cw.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let z_cands: f64 = cw.iter().map(|&(_, w)| w).sum();
     let z_tot = z_total.max(z_cands);
     if !(z_tot > 0.0) || !z_tot.is_finite() {
         return None;
@@ -555,7 +568,6 @@ pub fn sample_from_gpu_cands(
         return cw.last().map(|&(tok, _)| SampleOutcome { token: tok, logprob: 0.0, top_logprobs: Vec::new() });
     }
 
-    cw.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
     if params.top_k > 0 {
         let k = params.top_k as usize;
         if cw.len() < k && z_cands < z_tot * 0.999999 {
@@ -619,12 +631,12 @@ fn filtered_probs_from_cands(
     if cands_raw.is_empty() { return None; }
     let inv_t = 1.0 / params.temperature.max(1e-6);
     let mut cw: Vec<(i32, f64)> = Vec::with_capacity(cands_raw.len());
-    let mut z_cands = 0.0f64;
     for &(tok, v) in cands_raw {
         let w = (((v - gmax) * inv_t) as f64).exp();
         cw.push((tok, w));
-        z_cands += w;
     }
+    cw.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let z_cands: f64 = cw.iter().map(|&(_, w)| w).sum();
     let z_tot = z_total.max(z_cands);
     if !(z_tot > 0.0) || !z_tot.is_finite() { return None; }
 
@@ -633,7 +645,6 @@ fn filtered_probs_from_cands(
         return Some((cw, z_tot, z_cands));
     }
 
-    cw.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
     if params.top_k > 0 {
         let k = params.top_k as usize;
         if cw.len() < k && z_cands < z_tot * 0.999999 {

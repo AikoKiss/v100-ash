@@ -10,7 +10,7 @@ use axum::{
 };
 use catrt_cuda::{CudaContext, CudaFunc, CudaModule, CudaStream, DeviceBuf};
 use catrt_loader::SafetensorFile;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -45,6 +45,7 @@ struct MbKernels {
     mean_pool: CudaFunc,
     cls_gather: CudaFunc,
     head_norm_cls_sig: CudaFunc,
+    gemv_m8: CudaFunc,
     gemm_128x128: CudaFunc,
     gemm_64x64: CudaFunc,
     gemm_m16: CudaFunc,
@@ -56,13 +57,12 @@ impl MbKernels {
         let f = |n: &str| m.get_function(n);
         let flash_varlen = f("mb_flash_attn_varlen_f16")?;
         let flash_varlen_hmma = f("mb_flash_attn_varlen_hmma_f16")?;
-        let _ = flash_varlen_hmma.set_max_dynamic_smem(13568);
+        flash_varlen_hmma.set_preferred_smem_carveout(100)?;
+        let gemv_m8 = f("gemv_fp16_m8")?;
         let gemm_128x128 = f("gemm_fp16_hmma_128x128_v2")?;
-        let _ = gemm_128x128.set_max_dynamic_smem(32768);
+        gemm_128x128.set_preferred_smem_carveout(100)?;
         let gemm_64x64 = f("gemm_fp16_hmma_64x64")?;
-        let gemm_m16 = f("gemm_fp16_hmma_m16")?;
-        let _ = gemm_64x64.set_max_dynamic_smem(20480);
-        let _ = gemm_m16.set_max_dynamic_smem(20480);
+        let gemm_m16 = f("gemm_fp16_hmma_m16_bn16")?;
         let embed_ln = f("mb_embed_layernorm_f16")?;
         let res_ln = f("mb_residual_layernorm_f16")?;
         let rope_qkv = f("mb_rope_qkv_unpad_f16")?;
@@ -81,6 +81,7 @@ impl MbKernels {
             mean_pool,
             cls_gather,
             head_norm_cls_sig,
+            gemv_m8,
             gemm_128x128,
             gemm_64x64,
             gemm_m16,
@@ -113,34 +114,33 @@ impl MbKernels {
             &mut pn as *mut _ as *mut c_void,
             &mut pk as *mut _ as *mut c_void,
         ];
-        if m <= 16 {
-            let mut params16 = [
-                &mut pa as *mut _ as *mut c_void,
-                &mut pb as *mut _ as *mut c_void,
-                &mut pc as *mut _ as *mut c_void,
-                &mut ppeer as *mut _ as *mut c_void,
-                &mut pm as *mut _ as *mut c_void,
-                &mut pn as *mut _ as *mut c_void,
-                &mut pk as *mut _ as *mut c_void,
-            ];
-            let gx = ((n as u32) + 31) / 32;
+        if m <= 8 {
+            let gx = ((n as u32) + 3) / 4;
+            unsafe {
+                self.gemv_m8
+                    .launch((gx, 1, 1), (128, 1, 1), 0, s, &mut params)
+            }
+        } else if m <= 16 && (k & 63) == 0 {
+            let gx = ((n as u32) + 15) / 16;
             unsafe {
                 self.gemm_m16
-                    .launch((gx, 1, 1), (128, 1, 1), 13824, s, &mut params16)
-            }
-        } else if m >= 512 && (n % 128 == 0) {
-            let gx = ((n as u32) + 127) / 128;
-            let gy = ((m as u32) + 127) / 128;
-            unsafe {
-                self.gemm_128x128
-                    .launch((gx, gy, 1), (256, 1, 1), 32768, s, &mut params)
+                    .launch((gx, 1, 1), (128, 1, 1), 9216, s, &mut params)
             }
         } else {
-            let gx = ((n as u32) + 63) / 64;
-            let gy = ((m as u32) + 63) / 64;
-            unsafe {
-                self.gemm_64x64
-                    .launch((gx, gy, 1), (128, 1, 1), 20480, s, &mut params)
+            let gx128 = ((n as u32) + 127) / 128;
+            let gy128 = ((m as u32) + 127) / 128;
+            if m >= 256 && gx128 * gy128 >= 64 {
+                unsafe {
+                    self.gemm_128x128
+                        .launch((gx128, gy128, 1), (256, 1, 1), 34816, s, &mut params)
+                }
+            } else {
+                let gx = ((n as u32) + 63) / 64;
+                let gy = ((m as u32) + 63) / 64;
+                unsafe {
+                    self.gemm_64x64
+                        .launch((gx, gy, 1), (128, 1, 1), 20480, s, &mut params)
+                }
             }
         }
     }
@@ -164,10 +164,10 @@ struct MbHeadWeights {
 }
 
 struct MbEngine {
-    ctx: CudaContext,
     stream: CudaStream,
     kernels: MbKernels,
     mode: Mode,
+    vocab_size: i32,
     use_tanh_gelu: i32,
     window_half: i32,
     eps: f32,
@@ -193,6 +193,7 @@ struct MbEngine {
     d_cls: DeviceBuf,
     d_dense: DeviceBuf,
     d_out_f32: DeviceBuf,
+    ctx: CudaContext,
 }
 
 fn upload_f16_tensor(sf: &SafetensorFile, name: &str) -> Result<DeviceBuf, String> {
@@ -246,6 +247,7 @@ impl MbEngine {
         let pfx = if mode == Mode::Rerank { "model." } else { "" };
 
         let tok_emb = upload_f16_tensor(&sf, &format!("{pfx}embeddings.tok_embeddings.weight"))?;
+        let vocab_size = (tok_emb.bytes / (H * 2)) as i32;
         let emb_norm_w = upload_f16_tensor(&sf, &format!("{pfx}embeddings.norm.weight"))?;
         let final_norm_w = upload_f16_tensor(&sf, &format!("{pfx}final_norm.weight"))?;
 
@@ -283,10 +285,10 @@ impl MbEngine {
 
         let a = |bytes: usize| DeviceBuf::alloc(bytes);
         let eng = Self {
-            ctx,
             stream,
             kernels,
             mode,
+            vocab_size,
             use_tanh_gelu,
             window_half,
             eps,
@@ -311,6 +313,7 @@ impl MbEngine {
             d_cls: a(MAX_BATCH_SEQS * H * 2)?,
             d_dense: a(MAX_BATCH_SEQS * H * 2)?,
             d_out_f32: a(MAX_BATCH_SEQS * H * 4)?,
+            ctx,
         };
         let (free_b, tot_b) = eng.ctx.mem_info().unwrap_or((0, 0));
         eprintln!(
@@ -356,7 +359,7 @@ impl MbEngine {
         }
 
         let max_slen = seqs.iter().map(|s| s.len()).max().unwrap_or(0);
-        let use_hmma_attn = max_slen >= 64;
+        let use_hmma_attn = max_slen >= 16;
         let q_step = if use_hmma_attn { 16i32 } else { 4i32 };
         let mut flat_ids = Vec::with_capacity(total_toks);
         let mut flat_pos = Vec::with_capacity(total_toks);
@@ -389,13 +392,14 @@ impl MbEngine {
         self.d_cu_seqlens.copy_from_host_async(&cu, s)?;
         self.d_tile_meta.copy_from_host_async(&tile_meta, s)?;
 
-        // 1. Embeddings + embeddings.norm (layer 0 skips attn_norm!)
+        // 1. Embeddings + embeddings.norm (layer 0 skips attn_norm, bounds-checked against vocab_size!)
         {
             let mut tid_p = self.d_tok_ids.ptr;
             let mut te_p = self.tok_emb.ptr;
             let mut nw_p = self.emb_norm_w.ptr;
             let mut out_p = self.d_h.ptr;
             let mut tl = t_len;
+            let mut vs = self.vocab_size;
             let mut ep = self.eps;
             let mut params = [
                 &mut tid_p as *mut _ as *mut c_void,
@@ -403,6 +407,7 @@ impl MbEngine {
                 &mut nw_p as *mut _ as *mut c_void,
                 &mut out_p as *mut _ as *mut c_void,
                 &mut tl as *mut _ as *mut c_void,
+                &mut vs as *mut _ as *mut c_void,
                 &mut ep as *mut _ as *mut c_void,
             ];
             unsafe {
@@ -442,7 +447,7 @@ impl MbEngine {
             // Wqkv: [T, 384] x [1152, 384]^T -> [T, 1152]
             k.linear(s, attn_in, lw.wqkv.ptr, self.d_qkv.ptr, t_len, 3 * H as i32, H as i32)?;
 
-            // RoPE Q and K
+            // RoPE Q and K (1 CTA per token covering all 12 Q/K heads!)
             {
                 let mut qkv_p = self.d_qkv.ptr;
                 let mut pos_p = self.d_pos_ids.ptr;
@@ -460,11 +465,11 @@ impl MbEngine {
                 ];
                 unsafe {
                     k.rope_qkv
-                        .launch((t_len as u32, 12, 1), (32, 1, 1), 0, s, &mut params)?;
+                        .launch((t_len as u32, 1, 1), (384, 1, 1), 1536, s, &mut params)?;
                 }
             }
 
-            // Bidirectional varlen FlashAttention (full or sliding)
+            // Bidirectional varlen FlashAttention (full or sliding, padded SMEM = 17088 B!)
             {
                 let mut qkv_p = self.d_qkv.ptr;
                 let mut tm_p = self.d_tile_meta.ptr;
@@ -481,7 +486,7 @@ impl MbEngine {
                 unsafe {
                     if use_hmma_attn {
                         k.flash_varlen_hmma
-                            .launch((num_tiles as u32, 6, 1), (128, 1, 1), 13568, s, &mut params)?;
+                            .launch((num_tiles as u32, 6, 1), (128, 1, 1), 17088, s, &mut params)?;
                     } else {
                         k.flash_varlen
                             .launch((num_tiles as u32, 6, 1), (128, 1, 1), 8192, s, &mut params)?;
@@ -517,7 +522,7 @@ impl MbEngine {
             // Wi: [T, 384] x [2304, 384]^T -> d_wi [T, 2304]
             k.linear(s, self.d_norm.ptr, lw.wi.ptr, self.d_wi.ptr, t_len, (2 * INTER) as i32, H as i32)?;
 
-            // GeGLU: [T, 2304] -> d_act [T, 1152]
+            // GeGLU: [T, 2304] -> d_act [T, 1152] (128-bit vectorized, 1 CTA/token!)
             {
                 let mut wi_p = self.d_wi.ptr;
                 let mut act_p = self.d_act.ptr;
@@ -531,7 +536,7 @@ impl MbEngine {
                 ];
                 unsafe {
                     k.geglu
-                        .launch((t_len as u32, 5, 1), (256, 1, 1), 0, s, &mut params)?;
+                        .launch((t_len as u32, 1, 1), (144, 1, 1), 0, s, &mut params)?;
                 }
             }
 
@@ -638,6 +643,9 @@ struct AppState {
     tokenizer: Tokenizer,
     model_name: String,
     mode: Mode,
+    vocab_size: i32,
+    cls_id: i32,
+    sep_id: i32,
 }
 
 fn b64_encode(bytes: &[u8]) -> String {
@@ -683,113 +691,244 @@ struct EmbedReq {
     dimensions: Option<usize>,
 }
 
-fn encode_single(tok: &Tokenizer, text: &str) -> Result<Vec<i32>, String> {
-    let enc = tok.encode(text, true).map_err(|e| format!("tok: {e}"))?;
-    let mut ids: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
+fn clamp_single_ids(mut ids: Vec<i32>, cls_id: i32, sep_id: i32) -> Vec<i32> {
     if ids.len() > MAX_SEQ_LEN {
         ids.truncate(MAX_SEQ_LEN);
         if let Some(last) = ids.last_mut() {
-            *last = 1; // <eos>
+            *last = sep_id;
         }
     }
     if ids.is_empty() {
-        ids.push(2);
-        ids.push(1);
+        ids.push(cls_id);
+        ids.push(sep_id);
     }
-    Ok(ids)
+    ids
 }
 
-fn encode_pair(tok: &Tokenizer, q: &str, d: &str) -> Result<Vec<i32>, String> {
-    let enc = tok.encode((q, d), true).map_err(|e| format!("tok pair: {e}"))?;
-    let mut ids: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
-    if ids.len() > MAX_SEQ_LEN {
-        ids.truncate(MAX_SEQ_LEN);
-        if let Some(last) = ids.last_mut() {
-            *last = 1; // <eos>
+fn encode_singles_batch(tok: &Tokenizer, texts: &[String], cls_id: i32, sep_id: i32) -> Result<Vec<Vec<i32>>, String> {
+    let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
+    let encs = tok.encode_batch(refs, true).map_err(|e| format!("tok batch: {e}"))?;
+    Ok(encs
+        .into_iter()
+        .map(|enc| {
+            let ids: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
+            clamp_single_ids(ids, cls_id, sep_id)
+        })
+        .collect())
+}
+
+fn encode_pairs_batch(
+    tok: &Tokenizer,
+    pairs: &[(String, String)],
+    cls_id: i32,
+    sep_id: i32,
+) -> Result<Vec<Vec<i32>>, String> {
+    let inputs: Vec<(&str, &str)> = pairs.iter().map(|(q, d)| (q.as_str(), d.as_str())).collect();
+    let encs = tok.encode_batch(inputs, true).map_err(|e| format!("tok pair batch: {e}"))?;
+    let mut out = Vec::with_capacity(encs.len());
+    for (idx, enc) in encs.into_iter().enumerate() {
+        let ids = enc.get_ids();
+        if ids.len() <= MAX_SEQ_LEN {
+            let mut v: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
+            if v.is_empty() {
+                v.push(cls_id);
+                v.push(sep_id);
+            }
+            out.push(v);
+        } else {
+            // Preserve query tokens and truncate document first (LongestFirst / doc-truncation)!
+            let (q, d) = &pairs[idx];
+            let q_enc = tok.encode(q.as_str(), false).map_err(|e| format!("tok q: {e}"))?;
+            let d_enc = tok.encode(d.as_str(), false).map_err(|e| format!("tok d: {e}"))?;
+            let budget = MAX_SEQ_LEN - 3; // [CLS] q [SEP] d [SEP]
+            let q_raw = q_enc.get_ids();
+            let d_raw = d_enc.get_ids();
+            let q_take = if q_raw.len() + d_raw.len() <= budget {
+                q_raw.len()
+            } else if q_raw.len() <= budget / 2 {
+                q_raw.len()
+            } else {
+                budget.saturating_sub(d_raw.len().min(budget / 2)).min(q_raw.len())
+            };
+            let d_take = budget.saturating_sub(q_take).min(d_raw.len());
+            let mut v = Vec::with_capacity(3 + q_take + d_take);
+            v.push(cls_id);
+            v.extend(q_raw[..q_take].iter().map(|&x| x as i32));
+            v.push(sep_id);
+            v.extend(d_raw[..d_take].iter().map(|&x| x as i32));
+            v.push(sep_id);
+            out.push(v);
         }
     }
-    Ok(ids)
+    Ok(out)
+}
+
+fn parse_valid_token_slice(arr: &[Value], vocab_size: i32) -> Result<Vec<i32>, String> {
+    if arr.is_empty() {
+        return Err("token array must not be empty".into());
+    }
+    let mut out = Vec::with_capacity(arr.len().min(MAX_SEQ_LEN));
+    for x in arr.iter().take(MAX_SEQ_LEN) {
+        let Some(v) = x.as_i64() else {
+            return Err("token array must contain only integer token IDs".into());
+        };
+        if v < 0 || v >= vocab_size as i64 {
+            return Err(format!("token ID {v} out of valid range 0..{vocab_size}"));
+        }
+        out.push(v as i32);
+    }
+    Ok(out)
+}
+
+enum ParsedEmbedInput {
+    Strings(Vec<String>),
+    TokenSeqs(Vec<Vec<i32>>),
+}
+
+#[derive(Serialize)]
+struct FloatEmbedItem<'a> {
+    object: &'static str,
+    index: usize,
+    embedding: &'a [f32],
+}
+
+#[derive(Serialize)]
+struct FloatEmbedUsage {
+    prompt_tokens: usize,
+    total_tokens: usize,
+}
+
+#[derive(Serialize)]
+struct FloatEmbedResp<'a> {
+    object: &'static str,
+    data: Vec<FloatEmbedItem<'a>>,
+    model: String,
+    usage: FloatEmbedUsage,
 }
 
 async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<EmbedReq>) -> Response {
     if st.mode != Mode::Embed {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "not an embed server"}))).into_response();
     }
-    let seqs: Result<Vec<Vec<i32>>, String> = match &req.input {
-        Value::String(s) => encode_single(&st.tokenizer, s).map(|v| vec![v]),
-        Value::Array(arr) if arr.is_empty() => Ok(Vec::new()),
+    if let Some(d) = req.dimensions {
+        if d == 0 || d > H {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("dimensions must be in 1..={H}")})),
+            )
+                .into_response();
+        }
+    }
+    let parsed: Result<ParsedEmbedInput, String> = match &req.input {
+        Value::String(s) => Ok(ParsedEmbedInput::Strings(vec![s.clone()])),
+        Value::Array(arr) if arr.is_empty() => Err("input batch must not be empty".into()),
         Value::Array(arr) => {
             if arr[0].is_string() {
-                arr.iter()
-                    .map(|v| encode_single(&st.tokenizer, v.as_str().unwrap_or("")))
-                    .collect()
+                let mut texts = Vec::with_capacity(arr.len());
+                for v in arr {
+                    let Some(s) = v.as_str() else {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": "mixed types in input array; expected all strings"})),
+                        )
+                            .into_response();
+                    };
+                    texts.push(s.to_string());
+                }
+                Ok(ParsedEmbedInput::Strings(texts))
             } else if arr[0].is_number() {
-                Ok(vec![arr
-                    .iter()
-                    .map(|v| v.as_i64().unwrap_or(0) as i32)
-                    .take(MAX_SEQ_LEN)
-                    .collect()])
+                parse_valid_token_slice(arr, st.vocab_size).map(|v| ParsedEmbedInput::TokenSeqs(vec![v]))
             } else if arr[0].is_array() {
-                Ok(arr
-                    .iter()
-                    .map(|sub| {
-                        sub.as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|x| x.as_i64().unwrap_or(0) as i32)
-                            .take(MAX_SEQ_LEN)
-                            .collect()
-                    })
-                    .collect())
+                let mut seqs = Vec::with_capacity(arr.len());
+                for sub in arr {
+                    let Some(sub_arr) = sub.as_array() else {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": "mixed types in input array; expected all token arrays"})),
+                        )
+                            .into_response();
+                    };
+                    match parse_valid_token_slice(sub_arr, st.vocab_size) {
+                        Ok(s) => seqs.push(s),
+                        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+                    }
+                }
+                Ok(ParsedEmbedInput::TokenSeqs(seqs))
             } else {
                 Err("unsupported input type".into())
             }
         }
         _ => Err("input must be string or array".into()),
     };
-    let seqs = match seqs {
+    let parsed = match parsed {
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     };
-    let b = seqs.len();
     let st2 = st.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let eng = st2.engine.lock().unwrap();
-        eng.forward_batch(&seqs)
+    let res = tokio::task::spawn_blocking(move || -> Result<(Vec<f32>, usize, usize), (StatusCode, String)> {
+        let seqs = match parsed {
+            ParsedEmbedInput::Strings(texts) => {
+                encode_singles_batch(&st2.tokenizer, &texts, st2.cls_id, st2.sep_id)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+            }
+            ParsedEmbedInput::TokenSeqs(s) => s,
+        };
+        let b = seqs.len();
+        let eng = st2.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let (vecs, total_toks) = eng.forward_batch(&seqs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        Ok((vecs, total_toks, b))
     })
     .await;
-    let (vecs, total_toks) = match res {
+    let (vecs, total_toks, b) = match res {
         Ok(Ok(x)) => x,
-        Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
+        Ok(Err((code, e))) => return (code, Json(json!({"error": e}))).into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     };
     let use_b64 = req.encoding_format.as_deref() == Some("base64");
     let dim = req.dimensions.unwrap_or(H).min(H);
-    let mut data = Vec::with_capacity(b);
-    for i in 0..b {
-        let slice = &vecs[i * H..i * H + dim];
-        let emb_val = if use_b64 {
+    let model_name = req.model.unwrap_or_else(|| st.model_name.clone());
+    if use_b64 {
+        let mut data = Vec::with_capacity(b);
+        for i in 0..b {
+            let slice = &vecs[i * H..i * H + dim];
             let bytes: Vec<u8> = slice.iter().flat_map(|f| f.to_le_bytes()).collect();
-            json!(b64_encode(&bytes))
-        } else {
-            json!(slice)
-        };
-        data.push(json!({
-            "object": "embedding",
-            "index": i,
-            "embedding": emb_val
-        }));
-    }
-    Json(json!({
-        "object": "list",
-        "data": data,
-        "model": req.model.unwrap_or_else(|| st.model_name.clone()),
-        "usage": {
-            "prompt_tokens": total_toks,
-            "total_tokens": total_toks
+            data.push(json!({
+                "object": "embedding",
+                "index": i,
+                "embedding": b64_encode(&bytes)
+            }));
         }
-    }))
-    .into_response()
+        Json(json!({
+            "object": "list",
+            "data": data,
+            "model": model_name,
+            "usage": {
+                "prompt_tokens": total_toks,
+                "total_tokens": total_toks
+            }
+        }))
+        .into_response()
+    } else {
+        let mut data = Vec::with_capacity(b);
+        for i in 0..b {
+            data.push(FloatEmbedItem {
+                object: "embedding",
+                index: i,
+                embedding: &vecs[i * H..i * H + dim],
+            });
+        }
+        let body = serde_json::to_vec(&FloatEmbedResp {
+            object: "list",
+            data,
+            model: model_name,
+            usage: FloatEmbedUsage {
+                prompt_tokens: total_toks,
+                total_tokens: total_toks,
+            },
+        })
+        .unwrap_or_default();
+        ([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response()
+    }
 }
 
 #[derive(Deserialize)]
@@ -808,29 +947,46 @@ async fn rerank(State(st): State<Arc<AppState>>, Json(req): Json<RerankReq>) -> 
     if st.mode != Mode::Rerank {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "not a rerank server"}))).into_response();
     }
+    if req.documents.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "documents must not be empty"}))).into_response();
+    }
     let mut texts = Vec::with_capacity(req.documents.len());
-    let mut seqs = Vec::with_capacity(req.documents.len());
+    let mut pairs = Vec::with_capacity(req.documents.len());
     for doc in &req.documents {
         let t = match doc {
             Value::String(s) => s.clone(),
-            Value::Object(m) => m.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            _ => String::new(),
+            Value::Object(m) => match m.get("text").and_then(|v| v.as_str()) {
+                Some(s) => s.to_string(),
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": "document object must contain string field 'text'"})),
+                    )
+                        .into_response()
+                }
+            },
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "each document must be a string or {\"text\": ...} object"})),
+                )
+                    .into_response()
+            }
         };
-        match encode_pair(&st.tokenizer, &req.query, &t) {
-            Ok(ids) => seqs.push(ids),
-            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
-        }
+        pairs.push((req.query.clone(), t.clone()));
         texts.push(t);
     }
     let st2 = st.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let eng = st2.engine.lock().unwrap();
-        eng.forward_batch(&seqs)
+    let res = tokio::task::spawn_blocking(move || -> Result<(Vec<f32>, usize), (StatusCode, String)> {
+        let seqs = encode_pairs_batch(&st2.tokenizer, &pairs, st2.cls_id, st2.sep_id)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let eng = st2.engine.lock().unwrap_or_else(|e| e.into_inner());
+        eng.forward_batch(&seqs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
     })
     .await;
     let (scores, total_toks) = match res {
         Ok(Ok(x)) => x,
-        Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
+        Ok(Err((code, e))) => return (code, Json(json!({"error": e}))).into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     };
     let mut idxs: Vec<usize> = (0..scores.len()).collect();
@@ -875,11 +1031,20 @@ struct ScoreReq {
     model: Option<String>,
 }
 
-fn as_str_vec(v: &Value) -> Vec<String> {
+fn as_str_vec(v: &Value) -> Result<Vec<String>, &'static str> {
     match v {
-        Value::String(s) => vec![s.clone()],
-        Value::Array(a) => a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect(),
-        _ => Vec::new(),
+        Value::String(s) => Ok(vec![s.clone()]),
+        Value::Array(a) => {
+            let mut out = Vec::with_capacity(a.len());
+            for x in a {
+                let Some(s) = x.as_str() else {
+                    return Err("text_1 and text_2 arrays must contain only strings");
+                };
+                out.push(s.to_string());
+            }
+            Ok(out)
+        }
+        _ => Err("text_1 and text_2 must be string or array of strings"),
     }
 }
 
@@ -887,30 +1052,35 @@ async fn score(State(st): State<Arc<AppState>>, Json(req): Json<ScoreReq>) -> Re
     if st.mode != Mode::Rerank {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "not a rerank server"}))).into_response();
     }
-    let t1 = as_str_vec(&req.text_1);
-    let t2 = as_str_vec(&req.text_2);
+    let t1 = match as_str_vec(&req.text_1) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    };
+    let t2 = match as_str_vec(&req.text_2) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    };
     let n = t1.len().max(t2.len());
     if t1.is_empty() || t2.is_empty() || (t1.len() != t2.len() && t1.len() != 1 && t2.len() != 1) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "text_1 and text_2 length mismatch"}))).into_response();
     }
-    let mut seqs = Vec::with_capacity(n);
+    let mut pairs = Vec::with_capacity(n);
     for i in 0..n {
-        let a = &t1[if t1.len() == 1 { 0 } else { i }];
-        let b = &t2[if t2.len() == 1 { 0 } else { i }];
-        match encode_pair(&st.tokenizer, a, b) {
-            Ok(ids) => seqs.push(ids),
-            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
-        }
+        let a = t1[if t1.len() == 1 { 0 } else { i }].clone();
+        let b = t2[if t2.len() == 1 { 0 } else { i }].clone();
+        pairs.push((a, b));
     }
     let st2 = st.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let eng = st2.engine.lock().unwrap();
-        eng.forward_batch(&seqs)
+    let res = tokio::task::spawn_blocking(move || -> Result<(Vec<f32>, usize), (StatusCode, String)> {
+        let seqs = encode_pairs_batch(&st2.tokenizer, &pairs, st2.cls_id, st2.sep_id)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let eng = st2.engine.lock().unwrap_or_else(|e| e.into_inner());
+        eng.forward_batch(&seqs).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
     })
     .await;
     let (scores, total_toks) = match res {
         Ok(Ok(x)) => x,
-        Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
+        Ok(Err((code, e))) => return (code, Json(json!({"error": e}))).into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     };
     let data: Vec<Value> = scores
@@ -965,7 +1135,18 @@ async fn main() {
     let cubin = args
         .get("cubin")
         .cloned()
-        .unwrap_or_else(|| "/opt/serve/catrt-rs/bin/catrt_kernels_sm70.cubin".into());
+        .unwrap_or_else(|| {
+            for cand in [
+                "/dev/shm/catrt-rs-cubin/catrt_kernels_sm70.cubin",
+                "/opt/serve/catrt-rs/bin/catrt_kernels_sm70.cubin",
+                "bin/catrt_kernels_sm70.cubin",
+            ] {
+                if Path::new(cand).exists() {
+                    return cand.into();
+                }
+            }
+            "/opt/serve/catrt-rs/bin/catrt_kernels_sm70.cubin".into()
+        });
     let gpu: i32 = args.get("gpu").and_then(|s| s.parse().ok()).unwrap_or(1);
     let host = args.get("host").cloned().unwrap_or_else(|| "0.0.0.0".into());
     let port: u16 = args
@@ -977,13 +1158,28 @@ async fn main() {
     let mut tokenizer = Tokenizer::from_file(&tok_path).expect("load tokenizer.json");
     let _ = tokenizer.with_padding(None);
     let _ = tokenizer.with_truncation(None);
+    let cls_id = tokenizer
+        .token_to_id("[CLS]")
+        .or_else(|| tokenizer.token_to_id("<s>"))
+        .unwrap_or(50281) as i32;
+    let sep_id = tokenizer
+        .token_to_id("[SEP]")
+        .or_else(|| tokenizer.token_to_id("</s>"))
+        .unwrap_or(50282) as i32;
 
     let eng = MbEngine::load(&model_dir, &cubin, gpu, mode).expect("load MbEngine");
+    let vocab_size = eng.vocab_size;
+    eprintln!(
+        "[catrt-modernbert] special tokens resolved: cls_id={cls_id}, sep_id={sep_id}, vocab_size={vocab_size}"
+    );
     let st = Arc::new(AppState {
         engine: Mutex::new(eng),
         tokenizer,
         model_name: served_name,
         mode,
+        vocab_size,
+        cls_id,
+        sep_id,
     });
 
     let app = Router::new()

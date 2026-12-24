@@ -7,8 +7,10 @@
 //! Zero CPU round-trips for state save/restore: all copies use `cuMemcpyDtoDAsync_v2`!
 
 use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
 use catrt_cuda::{CUdeviceptr, CudaContext, CudaStream, DeviceBuf};
 use crate::engine::RankScratch;
+use crate::kernels::Sm70Kernels;
 use crate::weights::{GDN_D, GDN_HV_LOCAL, GDN_QKV_LOCAL, HC_DIM, QSA_BLOCK_SIZE, QSA_D};
 
 const PLE_SLOT_BYTES: usize = HC_DIM * 9 * 2; // 147,456 B
@@ -25,6 +27,9 @@ pub struct RankStatePool {
     pub gdn_conv_pool: Vec<DeviceBuf>,  // 30 x [max_slots, 4096, 3] f16
     pub gdn_ssm_pool: Vec<DeviceBuf>,   // 30 x [max_slots, 16, 128, 128] f32
     pub qsa_raw_k_pool: Vec<DeviceBuf>, // 10 x [max_slots, 4, 128] f16
+    pub gdn_conv_pool_ptrs: DeviceBuf,  // [30] u64
+    pub gdn_ssm_pool_ptrs: DeviceBuf,   // [30] u64
+    pub qsa_rawk_pool_ptrs: DeviceBuf,  // [10] u64
     pub dflash_kv_pool: Option<DeviceBuf>, // [max_slots, 5, 2, 2048, 128] f16
 }
 
@@ -42,6 +47,24 @@ impl RankStatePool {
         for _ in 0..10 {
             qsa_raw_k_pool.push(DeviceBuf::alloc_zeroed(max_slots * QSA_RAWK_SLOT_BYTES, stream)?);
         }
+        let gdn_conv_pool_ptrs = {
+            let v: Vec<u64> = gdn_conv_pool.iter().map(|b| b.ptr).collect();
+            let buf = DeviceBuf::alloc(30 * 8)?;
+            buf.copy_from_host(&v)?;
+            buf
+        };
+        let gdn_ssm_pool_ptrs = {
+            let v: Vec<u64> = gdn_ssm_pool.iter().map(|b| b.ptr).collect();
+            let buf = DeviceBuf::alloc(30 * 8)?;
+            buf.copy_from_host(&v)?;
+            buf
+        };
+        let qsa_rawk_pool_ptrs = {
+            let v: Vec<u64> = qsa_raw_k_pool.iter().map(|b| b.ptr).collect();
+            let buf = DeviceBuf::alloc(10 * 8)?;
+            buf.copy_from_host(&v)?;
+            buf
+        };
         let dflash_kv_pool = if with_dflash {
             Some(DeviceBuf::alloc_zeroed(max_slots * DFLASH_KV_SLOT_BYTES, stream)?)
         } else {
@@ -53,47 +76,47 @@ impl RankStatePool {
             gdn_conv_pool,
             gdn_ssm_pool,
             qsa_raw_k_pool,
+            gdn_conv_pool_ptrs,
+            gdn_ssm_pool_ptrs,
+            qsa_rawk_pool_ptrs,
             dflash_kv_pool,
         })
     }
 
     pub fn save_slot_to_pool(
         &self,
+        kernels: &Sm70Kernels,
         sc: &RankScratch,
         seq_slot: usize,
         pool_idx: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
         assert!(pool_idx < self.max_slots);
-        DeviceBuf::copy_dtod_async(
-            self.ple_conv_pool.ptr + (pool_idx * PLE_SLOT_BYTES) as u64,
-            sc.ple_conv_state.ptr + (seq_slot * PLE_SLOT_BYTES) as u64,
-            PLE_SLOT_BYTES,
-            stream,
-        )?;
-        for i in 0..30 {
-            DeviceBuf::copy_dtod_async(
-                self.gdn_conv_pool[i].ptr + (pool_idx * GDN_CONV_SLOT_BYTES) as u64,
-                sc.gdn_conv_states[i].ptr + (seq_slot * GDN_CONV_SLOT_BYTES) as u64,
-                GDN_CONV_SLOT_BYTES,
-                stream,
-            )?;
-            DeviceBuf::copy_dtod_async(
-                self.gdn_ssm_pool[i].ptr + (pool_idx * GDN_SSM_SLOT_BYTES) as u64,
-                sc.gdn_ssm_states[i].ptr + (seq_slot * GDN_SSM_SLOT_BYTES) as u64,
-                GDN_SSM_SLOT_BYTES,
-                stream,
-            )?;
-        }
-        for i in 0..10 {
-            DeviceBuf::copy_dtod_async(
-                self.qsa_raw_k_pool[i].ptr + (pool_idx * QSA_RAWK_SLOT_BYTES) as u64,
-                sc.qsa_raw_k_rings[i].ptr + (seq_slot * QSA_RAWK_SLOT_BYTES) as u64,
-                QSA_RAWK_SLOT_BYTES,
-                stream,
-            )?;
-        }
-        Ok(())
+        let mut ssm_sc = sc.gdn_ssm_dst_ptrs.ptr;
+        let mut ssm_pl = self.gdn_ssm_pool_ptrs.ptr;
+        let mut cnv_sc = sc.gdn_conv_dst_ptrs.ptr;
+        let mut cnv_pl = self.gdn_conv_pool_ptrs.ptr;
+        let mut rwk_sc = sc.qsa_rawk_dst_ptrs.ptr;
+        let mut rwk_pl = self.qsa_rawk_pool_ptrs.ptr;
+        let mut ple_sc = sc.ple_conv_state.ptr;
+        let mut ple_pl = self.ple_conv_pool.ptr;
+        let mut s_slot = seq_slot as i32;
+        let mut p_idx = pool_idx as i32;
+        let mut mode = 0i32;
+        let mut params = [
+            &mut ssm_sc as *mut _ as *mut c_void,
+            &mut ssm_pl as *mut _ as *mut c_void,
+            &mut cnv_sc as *mut _ as *mut c_void,
+            &mut cnv_pl as *mut _ as *mut c_void,
+            &mut rwk_sc as *mut _ as *mut c_void,
+            &mut rwk_pl as *mut _ as *mut c_void,
+            &mut ple_sc as *mut _ as *mut c_void,
+            &mut ple_pl as *mut _ as *mut c_void,
+            &mut s_slot as *mut _ as *mut c_void,
+            &mut p_idx as *mut _ as *mut c_void,
+            &mut mode as *mut _ as *mut c_void,
+        ];
+        unsafe { kernels.prefix_state_copy_kernel.launch((528, 1, 1), (256, 1, 1), 0, stream, &mut params) }
     }
 
     pub fn save_dflash_kv(&self, pool_idx: usize, kv_src: CUdeviceptr, stream: &CudaStream) -> Result<(), String> {
@@ -124,41 +147,38 @@ impl RankStatePool {
 
     pub fn restore_pool_to_slot(
         &self,
+        kernels: &Sm70Kernels,
         sc: &RankScratch,
         pool_idx: usize,
         seq_slot: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
         assert!(pool_idx < self.max_slots);
-        DeviceBuf::copy_dtod_async(
-            sc.ple_conv_state.ptr + (seq_slot * PLE_SLOT_BYTES) as u64,
-            self.ple_conv_pool.ptr + (pool_idx * PLE_SLOT_BYTES) as u64,
-            PLE_SLOT_BYTES,
-            stream,
-        )?;
-        for i in 0..30 {
-            DeviceBuf::copy_dtod_async(
-                sc.gdn_conv_states[i].ptr + (seq_slot * GDN_CONV_SLOT_BYTES) as u64,
-                self.gdn_conv_pool[i].ptr + (pool_idx * GDN_CONV_SLOT_BYTES) as u64,
-                GDN_CONV_SLOT_BYTES,
-                stream,
-            )?;
-            DeviceBuf::copy_dtod_async(
-                sc.gdn_ssm_states[i].ptr + (seq_slot * GDN_SSM_SLOT_BYTES) as u64,
-                self.gdn_ssm_pool[i].ptr + (pool_idx * GDN_SSM_SLOT_BYTES) as u64,
-                GDN_SSM_SLOT_BYTES,
-                stream,
-            )?;
-        }
-        for i in 0..10 {
-            DeviceBuf::copy_dtod_async(
-                sc.qsa_raw_k_rings[i].ptr + (seq_slot * QSA_RAWK_SLOT_BYTES) as u64,
-                self.qsa_raw_k_pool[i].ptr + (pool_idx * QSA_RAWK_SLOT_BYTES) as u64,
-                QSA_RAWK_SLOT_BYTES,
-                stream,
-            )?;
-        }
-        Ok(())
+        let mut ssm_sc = sc.gdn_ssm_dst_ptrs.ptr;
+        let mut ssm_pl = self.gdn_ssm_pool_ptrs.ptr;
+        let mut cnv_sc = sc.gdn_conv_dst_ptrs.ptr;
+        let mut cnv_pl = self.gdn_conv_pool_ptrs.ptr;
+        let mut rwk_sc = sc.qsa_rawk_dst_ptrs.ptr;
+        let mut rwk_pl = self.qsa_rawk_pool_ptrs.ptr;
+        let mut ple_sc = sc.ple_conv_state.ptr;
+        let mut ple_pl = self.ple_conv_pool.ptr;
+        let mut s_slot = seq_slot as i32;
+        let mut p_idx = pool_idx as i32;
+        let mut mode = 1i32;
+        let mut params = [
+            &mut ssm_sc as *mut _ as *mut c_void,
+            &mut ssm_pl as *mut _ as *mut c_void,
+            &mut cnv_sc as *mut _ as *mut c_void,
+            &mut cnv_pl as *mut _ as *mut c_void,
+            &mut rwk_sc as *mut _ as *mut c_void,
+            &mut rwk_pl as *mut _ as *mut c_void,
+            &mut ple_sc as *mut _ as *mut c_void,
+            &mut ple_pl as *mut _ as *mut c_void,
+            &mut s_slot as *mut _ as *mut c_void,
+            &mut p_idx as *mut _ as *mut c_void,
+            &mut mode as *mut _ as *mut c_void,
+        ];
+        unsafe { kernels.prefix_state_copy_kernel.launch((528, 1, 1), (256, 1, 1), 0, stream, &mut params) }
     }
 
     /// Copy the populated prefix `[0..tail_len)` of a partial FP8 KV block (and its compressed K groups)
@@ -305,8 +325,8 @@ impl PrefixCache {
                 best = l;
             }
         }
-        if tokens.len() >= 256 {
-            if self.recent_prompts.len() >= 16 {
+        if tokens.len() >= 64 {
+            if self.recent_prompts.len() >= 32 {
                 self.recent_prompts.pop_front();
             }
             self.recent_prompts.push_back(tokens.to_vec());
@@ -426,8 +446,10 @@ impl PrefixCache {
     }
 
     /// Insert or refresh a cached prefix entry. Increments refcounts on owned blocks
-    /// and returns the GPU `state_pool_idx` where the caller must snapshot the slot's state.
-    /// If the exact `(prefix_len, hash)` already exists, returns `None` (no copy needed).
+    /// and returns `(state_pool_idx, state_already_valid)`:
+    /// - `Some((idx, false))`: new entry, caller must snapshot BOTH hybrid state and (if `has_dflash_kv`) `dflash_kv`
+    /// - `Some((idx, true))`: existing entry upgraded with `has_dflash_kv = true`, caller only snapshots `dflash_kv`
+    /// - `None`: already cached with matching `dflash_kv` (or cache full with 0 evictable entries)
     pub fn insert_or_touch(
         &mut self,
         prefix_len: usize,
@@ -436,11 +458,15 @@ impl PrefixCache {
         tail_block: Option<(i32, usize)>,
         ngram_ctx: [i32; 2],
         has_dflash_kv: bool,
-    ) -> Option<usize> {
+    ) -> Option<(usize, bool)> {
         self.clock += 1;
         let clk = self.clock;
         if let Some(existing) = self.entries.get_mut(&(prefix_len, hash)) {
             existing.last_used = clk;
+            if !existing.has_dflash_kv && has_dflash_kv {
+                existing.has_dflash_kv = true;
+                return Some((existing.state_pool_idx, true));
+            }
             return None;
         }
         let pool_idx = loop {
@@ -470,7 +496,7 @@ impl PrefixCache {
                 last_used: clk,
             },
         );
-        Some(pool_idx)
+        Some((pool_idx, false))
     }
 
     pub fn entry_count(&self) -> usize {

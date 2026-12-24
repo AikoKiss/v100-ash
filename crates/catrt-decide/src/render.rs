@@ -56,11 +56,19 @@ pub struct RenderedRequest {
 pub struct DecideTokenizer {
     pub tok: Tokenizer,
     pub added_strings: Vec<String>,
+    pub all_added_have_lt: bool,
     pub single_cache: HashMap<String, Option<u32>>,
     pub pair_codes: Vec<String>,
     pub classifier_ids: Vec<u32>,
     pub col_map: HashMap<u32, usize>,
     pub slot_token_id: u32,
+    im_user_state_ids: Vec<i32>,
+    sep_questions_ids: Vec<i32>,
+    im_end_asst_ids: Vec<i32>,
+    colon_sp_ids: Vec<i32>,
+    colon_ids: Vec<i32>,
+    nl_ids: Vec<i32>,
+    code_prefix_ids: HashMap<String, Vec<i32>>,
 }
 
 fn spellings(code: &str) -> Vec<String> {
@@ -143,15 +151,40 @@ impl DecideTokenizer {
             }
         }
         let slot_token_id = get_single(":").ok_or("':' is not a single token")?;
+        let all_added_have_lt = added_strings.iter().filter(|s| !s.is_empty()).all(|s| s.contains('<'));
+        let enc_raw = |s: &str| -> Result<Vec<i32>, String> {
+            let e = tok.encode(s, false).map_err(|e| format!("tokenize {s:?}: {e}"))?;
+            Ok(e.get_ids().iter().map(|&x| x as i32).collect())
+        };
+        let mut im_user_state_ids = enc_raw(&format!("{IM_START}user\n"))?;
+        im_user_state_ids.extend(enc_raw("State:\n")?);
+        let mut sep_questions_ids = enc_raw("\n\n")?;
+        sep_questions_ids.extend(enc_raw("Questions:\n")?);
+        let im_end_asst_ids = enc_raw(&format!("{IM_END}\n{IM_START}assistant\n"))?;
+        let colon_sp_ids = enc_raw(": ")?;
+        let colon_ids = enc_raw(":")?;
+        let nl_ids = enc_raw("\n")?;
+        let mut code_prefix_ids = HashMap::with_capacity(all_codes.len());
+        for code in &all_codes {
+            code_prefix_ids.insert(code.clone(), enc_raw(&format!("  {code}"))?);
+        }
 
         Ok(Self {
             tok,
             added_strings,
+            all_added_have_lt,
             single_cache,
             pair_codes,
             classifier_ids,
             col_map,
             slot_token_id,
+            im_user_state_ids,
+            sep_questions_ids,
+            im_end_asst_ids,
+            colon_sp_ids,
+            colon_ids,
+            nl_ids,
+            code_prefix_ids,
         })
     }
 
@@ -169,7 +202,8 @@ impl DecideTokenizer {
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        let has_added = self.added_strings.iter().any(|s| !s.is_empty() && text.contains(s.as_str()));
+        let has_added = (!self.all_added_have_lt || text.contains('<'))
+            && self.added_strings.iter().any(|s| !s.is_empty() && text.contains(s.as_str()));
         if !has_added {
             return self.enc(text);
         }
@@ -348,13 +382,11 @@ impl DecideTokenizer {
             }
         }
 
-        // Exact typed_render.py token layout
+        // Exact typed_render.py token layout (using pre-tokenized static prompt fragments!)
         let mut ids: Vec<i32> = Vec::with_capacity(256 + state_str.len() / 2);
-        ids.extend(self.enc(&format!("{IM_START}user\n"))?);
-        ids.extend(self.enc("State:\n")?);
+        ids.extend_from_slice(&self.im_user_state_ids);
         ids.extend(self.plain_ids(&state_str)?);
-        ids.extend(self.enc("\n\n")?);
-        ids.extend(self.enc("Questions:\n")?);
+        ids.extend_from_slice(&self.sep_questions_ids);
 
         let mut labels = Vec::with_capacity(specs.len());
         let mut codes_per_q: Vec<Vec<String>> = Vec::with_capacity(specs.len());
@@ -385,43 +417,45 @@ impl DecideTokenizer {
             };
             ids.extend(self.plain_ids(&format!("[{label}] ({kind}) "))?);
             ids.extend(self.plain_ids(instr)?);
-            ids.extend(self.enc("\n")?);
+            ids.extend_from_slice(&self.nl_ids);
             for ((code, key), desc) in codes.iter().zip(keys.iter()).zip(descs.iter()) {
-                ids.extend(self.enc(&format!("  {code}"))?);
+                if let Some(cp) = self.code_prefix_ids.get(code) {
+                    ids.extend_from_slice(cp);
+                } else {
+                    ids.extend(self.enc(&format!("  {code}"))?);
+                }
                 if kind == "noul" {
                     if !desc.is_empty() {
-                        ids.extend(self.enc(": ")?);
+                        ids.extend_from_slice(&self.colon_sp_ids);
                         ids.extend(self.plain_ids(desc)?);
                     }
                 } else if kind == "score" {
-                    ids.extend(self.enc(": ")?);
+                    ids.extend_from_slice(&self.colon_sp_ids);
                     ids.extend(self.plain_ids(desc)?);
                 } else {
-                    ids.extend(self.enc(": ")?);
+                    ids.extend_from_slice(&self.colon_sp_ids);
                     ids.extend(self.plain_ids(key)?);
                     if !desc.is_empty() && desc != key {
-                        ids.extend(self.enc(": ")?);
+                        ids.extend_from_slice(&self.colon_sp_ids);
                         ids.extend(self.plain_ids(desc)?);
                     }
                 }
-                ids.extend(self.enc("\n")?);
+                ids.extend_from_slice(&self.nl_ids);
             }
-            ids.extend(self.enc("\n")?);
+            ids.extend_from_slice(&self.nl_ids);
             labels.push(label);
             codes_per_q.push(codes);
         }
 
-        ids.extend(self.enc(&format!("{IM_END}\n{IM_START}assistant\n"))?);
+        ids.extend_from_slice(&self.im_end_asst_ids);
         let mut rendered_qs = Vec::with_capacity(specs.len());
-        let colon_ids = self.enc(":")?;
-        let nl_ids = self.enc("\n")?;
         for ((sp, label), codes) in specs.into_iter().zip(labels.iter()).zip(codes_per_q.iter()) {
             let mut line = self.plain_ids(label)?;
-            line.extend_from_slice(&colon_ids);
+            line.extend_from_slice(&self.colon_ids);
             let slot = ids.len() + line.len() - 1;
             let groups = self.alias_groups_cols(codes)?;
             ids.extend_from_slice(&line);
-            ids.extend_from_slice(&nl_ids);
+            ids.extend_from_slice(&self.nl_ids);
             rendered_qs.push(RenderedQuestion { spec: sp, slot, groups });
         }
 

@@ -20,7 +20,6 @@ pub struct RankScratch {
     pub xn_buf: DeviceBuf,      // [MAX_T, 8192] f16
     pub hc_down: DeviceBuf,     // [MAX_T, 260] f16
     pub hc_down_raw: DeviceBuf, // [MAX_T, 260] f16 (prefill GEMM output)
-    pub hc_up_raw: DeviceBuf,   // [MAX_T, 8192] f16
     pub inj_buf: DeviceBuf,     // [MAX_T, 4] f16
     pub blk_in: DeviceBuf,      // [MAX_T, 2048] f16
     pub blk_out: DeviceBuf,     // [MAX_T, 2048] f16
@@ -30,7 +29,6 @@ pub struct RankScratch {
     pub peer_recv_hc: DeviceBuf,  // 2 x [MAX_T, 8192] f16
     pub peer_recv_blk: DeviceBuf, // 4 x [MAX_T, 2048] f16
     pub peer_flag: DeviceBuf,     // [1] u32 (monotonic seq written by peer!)
-    pub hc_bar_cnt: DeviceBuf,    // [1] u32 (unused)
     pub hc_down_part: DeviceBuf,  // [4, 33, 8, 8] f32
     pub hc_down_cnt: DeviceBuf,   // [33] u32 (self-resetting)
     pub peer_arg_val: DeviceBuf,  // [8] f32
@@ -58,11 +56,7 @@ pub struct RankScratch {
     pub splitk_f32: DeviceBuf,    // [8, 16, 2048] f32 (1 MiB)
     pub gdn_qkvzab: DeviceBuf,    // [MAX_T, 6176] f16
     pub qsa_qkv: DeviceBuf,       // [MAX_T, 4608] f16
-    pub gdn_qkv: DeviceBuf,       // [MAX_T, 4096] f16
     pub gdn_qkv_c: DeviceBuf,     // [MAX_T, 4096] f16
-    pub gdn_z: DeviceBuf,         // [MAX_T, 2048] f16
-    pub gdn_a: DeviceBuf,         // [MAX_T, 16] f16
-    pub gdn_b: DeviceBuf,         // [MAX_T, 16] f16
     pub gdn_y: DeviceBuf,         // [MAX_T, 2048] f16
     pub gdn_q_norm: DeviceBuf,    // [Hk, MAX_T, 128] f16
     pub gdn_k_norm: DeviceBuf,    // [Hk, MAX_T, 128] f16
@@ -76,17 +70,14 @@ pub struct RankScratch {
     pub gdn_ssm_states: Vec<DeviceBuf>,  // 30 x [MAX_SEQS, 16, 128, 128] f32
 
     // QSA scratch + per-layer persistent FP8 E4M3 paged KV cache (10 QSA layers)
-    pub qsa_qg: DeviceBuf,        // [MAX_T, 4096] f16
-    pub qsa_k: DeviceBuf,         // [MAX_T, 256] f16
-    pub qsa_v: DeviceBuf,         // [MAX_T, 256] f16
     pub qsa_q: DeviceBuf,         // [MAX_T, 8, 256] f16
     pub qsa_gate: DeviceBuf,      // [MAX_T, 8, 256] f16
     pub qsa_ao: DeviceBuf,        // [MAX_T, 8, 256] f16
     pub qsa_idx_qk: DeviceBuf,    // [MAX_T, 640] f16
     pub qsa_iq: DeviceBuf,        // [MAX_T, 4, 128] f16
-    pub qsa_scores: DeviceBuf,    // [8, 8192] f32
-    pub qsa_topk: DeviceBuf,      // [8, 4099] i32
-    pub qsa_num_groups: DeviceBuf,// [8] i32
+    pub qsa_scores: DeviceBuf,    // [64, 32768] f32 (8 MiB, sub-batched in prefill!)
+    pub qsa_topk: DeviceBuf,      // [MAX_T, 2051] i32
+    pub qsa_num_groups: DeviceBuf,// [MAX_T] i32
     pub qsa_block_table: DeviceBuf,// [MAX_SEQS, 32] i32
     pub qsa_k_caches: Vec<DeviceBuf>,      // 10 x [num_blocks, 4096, 256] u8 (FP8 E4M3)
     pub qsa_v_caches: Vec<DeviceBuf>,      // 10 x [num_blocks, 4096, 256] u8 (FP8 E4M3)
@@ -113,7 +104,6 @@ pub struct RankScratch {
     pub moe_sh_sig_pre: DeviceBuf,  // [MAX_T] f32
     pub moe_sh_out_pre: DeviceBuf,  // [MAX_T, H_DIM] f16
     pub moe_inter_pre: DeviceBuf,   // [MAX_T * 8, I_LOCAL] f16
-    pub moe_out_f32: DeviceBuf,     // [MAX_T, H_DIM] f32
     pub moe_pre_offs: DeviceBuf,    // [257] i32
     pub moe_pre_perm: DeviceBuf,    // [MAX_T * 8] i32
     pub moe_pre_act_e: DeviceBuf,   // [256] i32
@@ -123,8 +113,6 @@ pub struct RankScratch {
     pub moe_tile_count: DeviceBuf,  // [MAX_TILES] i32
     pub moe_num_tiles: DeviceBuf,   // [1] i32
     pub moe_sorted_tok: DeviceBuf,  // [MAX_T * 8] i32
-    pub moe_sorted_w: DeviceBuf,    // [MAX_T * 8] f32
-    pub moe_tok_to_sorted: DeviceBuf, // [MAX_T * 8] i32
     pub moe_w2_tmp: DeviceBuf,      // [MAX_T * 8, H_DIM] f16
     pub gemm_splitk_buf: DeviceBuf, // [8, MAX_T, 260] f32 for split-K skinny GEMMs
 
@@ -148,10 +136,13 @@ pub struct RankScratch {
     pub ple_conv_snap: DeviceBuf,        // [8, 8192, 9] f16
     pub gdn_conv_snaps: Vec<DeviceBuf>,  // 30 x [8, 4096, 3] f16
     pub gdn_ssm_snaps: Vec<DeviceBuf>,   // 30 x [8, 16, 128, 128] f32
+    pub qsa_raw_k_snaps: Vec<DeviceBuf>, // 10 x [8, 4, 128] f16
     pub gdn_ssm_dst_ptrs: DeviceBuf,     // [30] u64
     pub gdn_ssm_src_ptrs: DeviceBuf,     // [30] u64
     pub gdn_conv_dst_ptrs: DeviceBuf,    // [30] u64
     pub gdn_conv_src_ptrs: DeviceBuf,    // [30] u64
+    pub qsa_rawk_dst_ptrs: DeviceBuf,    // [10] u64
+    pub qsa_rawk_src_ptrs: DeviceBuf,    // [10] u64
 }
 
 impl RankScratch {
@@ -175,26 +166,28 @@ impl RankScratch {
         let mut qsa_k_caches = Vec::with_capacity(10);
         let mut qsa_v_caches = Vec::with_capacity(10);
         let mut qsa_raw_k_rings = Vec::with_capacity(10);
+        let mut qsa_raw_k_snaps = Vec::with_capacity(10);
         let mut qsa_comp_k_caches = Vec::with_capacity(10);
         for _ in 0..10 {
             qsa_k_caches.push(a(num_kv_blocks * QSA_BLOCK_SIZE * QSA_D)?);
             qsa_v_caches.push(a(num_kv_blocks * QSA_BLOCK_SIZE * QSA_D)?);
             qsa_raw_k_rings.push(a(MAX_SEQS * 4 * 128 * 2)?);
+            qsa_raw_k_snaps.push(a(8 * 4 * 128 * 2)?);
             qsa_comp_k_caches.push(a(num_kv_blocks * (QSA_BLOCK_SIZE / 4) * 128 * 2)?);
         }
+        let qsa_rawk_dst_ptrs = { let v: Vec<u64> = qsa_raw_k_rings.iter().map(|b| b.ptr).collect(); let buf = DeviceBuf::alloc(10 * 8)?; buf.copy_from_host(&v)?; buf };
+        let qsa_rawk_src_ptrs = { let v: Vec<u64> = qsa_raw_k_snaps.iter().map(|b| b.ptr).collect(); let buf = DeviceBuf::alloc(10 * 8)?; buf.copy_from_host(&v)?; buf };
         Ok(Self {
             h_buf: a(MAX_BATCH_TOKENS * HC_DIM * 2)?,
             xn_buf: a(MAX_BATCH_TOKENS * HC_DIM * 2)?,
             hc_down: a(MAX_BATCH_TOKENS * 260 * 2)?,
             hc_down_raw: a(MAX_BATCH_TOKENS * 260 * 2)?,
-            hc_up_raw: a(MAX_BATCH_TOKENS * HC_DIM * 2)?,
             inj_buf: a(MAX_BATCH_TOKENS * 4 * 2)?,
             blk_in: a(MAX_BATCH_TOKENS * H_DIM * 2)?,
             blk_out: a(MAX_BATCH_TOKENS * H_DIM * 2)?,
             peer_recv_hc: a(2 * MAX_BATCH_TOKENS * HC_DIM * 2)?,
             peer_recv_blk: a(4 * MAX_BATCH_TOKENS * H_DIM * 2)?,
             peer_flag: a(4)?,
-            hc_bar_cnt: a(4)?,
             hc_down_part: a(4 * 33 * 8 * 8 * 4)?,
             hc_down_cnt: a(33 * 4)?,
             peer_arg_val: a(8 * 4)?,
@@ -216,11 +209,7 @@ impl RankScratch {
             splitk_f32: a(8 * 16 * 2048 * 4)?,
             gdn_qkvzab: a(MAX_BATCH_TOKENS * 6176 * 2)?,
             qsa_qkv: a(MAX_BATCH_TOKENS * 4608 * 2)?,
-            gdn_qkv: a(MAX_BATCH_TOKENS * GDN_QKV_LOCAL * 2)?,
             gdn_qkv_c: a(MAX_BATCH_TOKENS * GDN_QKV_LOCAL * 2)?,
-            gdn_z: a(MAX_BATCH_TOKENS * GDN_Z_LOCAL * 2)?,
-            gdn_a: a(MAX_BATCH_TOKENS * GDN_HV_LOCAL * 2)?,
-            gdn_b: a(MAX_BATCH_TOKENS * GDN_HV_LOCAL * 2)?,
             gdn_y: a(MAX_BATCH_TOKENS * GDN_Z_LOCAL * 2)?,
             gdn_q_norm: a(GDN_HK_LOCAL * MAX_BATCH_TOKENS * GDN_D * 2)?,
             gdn_k_norm: a(GDN_HK_LOCAL * MAX_BATCH_TOKENS * GDN_D * 2)?,
@@ -232,16 +221,13 @@ impl RankScratch {
             gdn_o_f32: a(GDN_HV_LOCAL * MAX_BATCH_TOKENS * GDN_D * 4)?,
             gdn_conv_states,
             gdn_ssm_states,
-            qsa_qg: a(MAX_BATCH_TOKENS * 4096 * 2)?,
-            qsa_k: a(MAX_BATCH_TOKENS * 256 * 2)?,
-            qsa_v: a(MAX_BATCH_TOKENS * 256 * 2)?,
             qsa_q: a(MAX_BATCH_TOKENS * 8 * 256 * 2)?,
             qsa_gate: a(MAX_BATCH_TOKENS * 8 * 256 * 2)?,
             qsa_ao: a(MAX_BATCH_TOKENS * 8 * 256 * 2)?,
             qsa_idx_qk: a(MAX_BATCH_TOKENS * 640 * 2)?,
             qsa_iq: a(MAX_BATCH_TOKENS * 4 * 128 * 2)?,
-            qsa_scores: a(MAX_BATCH_TOKENS * 8192 * 4)?,
-            qsa_topk: a(MAX_BATCH_TOKENS * 4099 * 4)?,
+            qsa_scores: a(64 * 32768 * 4)?,
+            qsa_topk: a(MAX_BATCH_TOKENS * 2051 * 4)?,
             qsa_num_groups: a(MAX_BATCH_TOKENS * 4)?,
             qsa_block_table: a(MAX_SEQS * 32 * 4)?,
             qsa_k_caches,
@@ -266,18 +252,15 @@ impl RankScratch {
             moe_sh_sig_pre: a(MAX_BATCH_TOKENS * 4)?,
             moe_sh_out_pre: a(MAX_BATCH_TOKENS * H_DIM * 2)?,
             moe_inter_pre: a(MAX_BATCH_TOKENS * 8 * I_LOCAL * 2)?,
-            moe_out_f32: a(MAX_BATCH_TOKENS * H_DIM * 4)?,
             moe_pre_offs: a(257 * 4)?,
             moe_pre_perm: a(MAX_BATCH_TOKENS * 8 * 4)?,
             moe_pre_act_e: a(256 * 4)?,
             moe_pre_n_act: a(4)?,
-            moe_tile_exp: a((256 + (MAX_BATCH_TOKENS * 8 + 31) / 32) * 4)?,
-            moe_tile_start: a((256 + (MAX_BATCH_TOKENS * 8 + 31) / 32) * 4)?,
-            moe_tile_count: a((256 + (MAX_BATCH_TOKENS * 8 + 31) / 32) * 4)?,
+            moe_tile_exp: a((256 + (MAX_BATCH_TOKENS * 8 + 15) / 16) * 4)?,
+            moe_tile_start: a((256 + (MAX_BATCH_TOKENS * 8 + 15) / 16) * 4)?,
+            moe_tile_count: a((256 + (MAX_BATCH_TOKENS * 8 + 15) / 16) * 4)?,
             moe_num_tiles: a(4)?,
             moe_sorted_tok: a(MAX_BATCH_TOKENS * 8 * 4)?,
-            moe_sorted_w: a(MAX_BATCH_TOKENS * 8 * 4)?,
-            moe_tok_to_sorted: a(MAX_BATCH_TOKENS * 8 * 4)?,
             moe_w2_tmp: a(MAX_BATCH_TOKENS * 8 * H_DIM * 2)?,
             gemm_splitk_buf: a(8 * MAX_BATCH_TOKENS * 260 * 4)?,
             lm_blk_vals: a(8 * LM_HEAD_BLOCKS * 4)?,
@@ -299,8 +282,11 @@ impl RankScratch {
             gdn_ssm_src_ptrs,
             gdn_conv_dst_ptrs,
             gdn_conv_src_ptrs,
+            qsa_rawk_dst_ptrs,
+            qsa_rawk_src_ptrs,
             gdn_conv_snaps,
             gdn_ssm_snaps,
+            qsa_raw_k_snaps,
         })
     }
 
@@ -325,7 +311,6 @@ pub struct RankState {
     pub peer_arg_val_ptr: CUdeviceptr,
     pub peer_arg_id_ptr: CUdeviceptr,
     pub seq_counter: u32,
-    pub hc_bar_counter: u32,
     pub dflash: Option<crate::dflash::DFlashRankState>,
     pub state_pool: Option<crate::prefix_cache::RankStatePool>,
     pub lm_logits_host: PinnedBuf<u16>,
@@ -575,7 +560,7 @@ impl RankState {
             }
 
             // attn_hc: combine pending (if any) + norm -> down_silu_inj -> up_mix
-            Self::run_hc(k, s, &lw.attn_hc, sc, sc.peer_recv_blk.ptr + Self::blk_slot_off(seq) as u64, seq, has_pending, m, eps, &mut self.hc_bar_counter)?;
+            Self::run_hc(k, s, &lw.attn_hc, sc, sc.peer_recv_blk.ptr + Self::blk_slot_off(seq) as u64, seq, has_pending, m, eps)?;
             if capture_aux {
                 if let Some(df) = &self.dflash {
                     let tap_opt = match l {
@@ -683,39 +668,44 @@ impl RankState {
                         ];
                         unsafe { k.qsa_prep_qk_rope_fp8_write.launch((m as u32, (QSA_HQ_LOCAL + 1) as u32, 1), (256, 1, 1), 1056, s, &mut params)?; }
                     }
-                    if use_seq_slots || use_sparse {
-                        k.linear_f16_m16(s, sc.blk_in.ptr, qw.idx_qk_w.ptr, sc.qsa_idx_qk.ptr, 0, m, 640, H_DIM as i32, sc.splitk_f32.ptr, 4)?;
-                        {
-                            let mut iq_in = sc.qsa_idx_qk.ptr; let mut ik_in = sc.qsa_idx_qk.ptr + 512 * 2;
-                            let mut qnw = qw.idx_q_norm_w.ptr; let mut knw = qw.idx_k_norm_w.ptr;
-                            let mut pos = sc.positions.ptr; let mut rkc = sc.qsa_raw_k_rings[qsa_idx].ptr;
-                            let mut ckc = sc.qsa_comp_k_caches[qsa_idx].ptr; let mut q2s = sc.q_to_seq.ptr;
-                            let mut csm = sc.comp_slot_map.ptr; let mut iqo = sc.qsa_iq.ptr;
-                            let mut nt = m; let mut th = ROPE_THETA; let mut e = eps; let mut qks = 640i32;
-                            let mut params = [
-                                &mut iq_in as *mut _ as *mut c_void, &mut ik_in as *mut _ as *mut c_void,
-                                &mut qnw as *mut _ as *mut c_void, &mut knw as *mut _ as *mut c_void,
-                                &mut pos as *mut _ as *mut c_void, &mut rkc as *mut _ as *mut c_void,
-                                &mut ckc as *mut _ as *mut c_void, &mut q2s as *mut _ as *mut c_void,
-                                &mut csm as *mut _ as *mut c_void, &mut iqo as *mut _ as *mut c_void,
-                                &mut nt as *mut _ as *mut c_void, &mut th as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
-                                &mut qks as *mut _ as *mut c_void,
-                            ];
-                            unsafe { k.qsa_indexer_prep_f16.launch((m as u32, 5, 1), (128, 1, 1), 528, s, &mut params)?; }
-                            let mut rp = [
-                                &mut ik_in as *mut _ as *mut c_void, &mut pos as *mut _ as *mut c_void,
-                                &mut rkc as *mut _ as *mut c_void, &mut q2s as *mut _ as *mut c_void,
-                                &mut nt as *mut _ as *mut c_void, &mut qks as *mut _ as *mut c_void,
-                            ];
-                            unsafe { k.qsa_update_raw_k_ring_f16.launch((1, 1, 1), (128, 1, 1), 0, s, &mut rp)?; }
-                        }
+                    // Unconditionally populate QSA compressed K cache & rollback-safe raw K ring!
+                    k.linear_f16_k2048_m8_packed(s, sc.blk_in.ptr, qw.idx_qk_packed.ptr, sc.qsa_idx_qk.ptr, 0, m, 640)?;
+                    {
+                        let mut iq_in = sc.qsa_idx_qk.ptr; let mut ik_in = sc.qsa_idx_qk.ptr + 512 * 2;
+                        let mut qnw = qw.idx_q_norm_w.ptr; let mut knw = qw.idx_k_norm_w.ptr;
+                        let mut pos = sc.positions.ptr; let mut rkc = sc.qsa_raw_k_rings[qsa_idx].ptr;
+                        let mut ckc = sc.qsa_comp_k_caches[qsa_idx].ptr; let mut q2s = sc.q_to_seq.ptr;
+                        let mut csm = sc.comp_slot_map.ptr; let mut iqo = sc.qsa_iq.ptr;
+                        let mut nt = m; let mut th = ROPE_THETA; let mut e = eps; let mut qks = 640i32;
+                        let mut params = [
+                            &mut iq_in as *mut _ as *mut c_void, &mut ik_in as *mut _ as *mut c_void,
+                            &mut qnw as *mut _ as *mut c_void, &mut knw as *mut _ as *mut c_void,
+                            &mut pos as *mut _ as *mut c_void, &mut rkc as *mut _ as *mut c_void,
+                            &mut ckc as *mut _ as *mut c_void, &mut q2s as *mut _ as *mut c_void,
+                            &mut csm as *mut _ as *mut c_void, &mut iqo as *mut _ as *mut c_void,
+                            &mut nt as *mut _ as *mut c_void, &mut th as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
+                            &mut qks as *mut _ as *mut c_void,
+                        ];
+                        unsafe { k.qsa_indexer_prep_f16.launch((m as u32, 5, 1), (128, 1, 1), 528, s, &mut params)?; }
+                        let mut rksnap: CUdeviceptr = if save_snaps { sc.qsa_raw_k_snaps[qsa_idx].ptr } else { 0 };
+                        let mut sslots = seq_slots_ptr;
+                        let mut tps = t_per_seq;
+                        let mut upd = if save_snaps { 0i32 } else { 1i32 };
+                        let mut rp = [
+                            &mut ik_in as *mut _ as *mut c_void, &mut pos as *mut _ as *mut c_void,
+                            &mut rkc as *mut _ as *mut c_void, &mut rksnap as *mut _ as *mut c_void,
+                            &mut q2s as *mut _ as *mut c_void, &mut sslots as *mut _ as *mut c_void,
+                            &mut nt as *mut _ as *mut c_void, &mut qks as *mut _ as *mut c_void,
+                            &mut tps as *mut _ as *mut c_void, &mut upd as *mut _ as *mut c_void,
+                        ];
+                        unsafe { k.qsa_update_raw_k_ring_f16.launch((num_seqs as u32, 1, 1), (128, 1, 1), 0, s, &mut rp)?; }
                     }
                     if use_sparse {
                         {
                             let mut iq = sc.qsa_iq.ptr; let mut ckc = sc.qsa_comp_k_caches[qsa_idx].ptr;
                             let mut bt = sc.qsa_block_table.ptr; let mut q2s = sc.q_to_seq.ptr;
                             let mut qng = sc.qsa_num_groups.ptr; let mut sco = sc.qsa_scores.ptr;
-                            let mut nq = m; let mut cbs = (QSA_BLOCK_SIZE / 4) as i32; let mut mb = 32i32; let mut mg = 8192i32;
+                            let mut nq = m; let mut cbs = (QSA_BLOCK_SIZE / 4) as i32; let mut mb = 32i32; let mut mg = 32768i32;
                             let mut params = [
                                 &mut iq as *mut _ as *mut c_void, &mut ckc as *mut _ as *mut c_void,
                                 &mut bt as *mut _ as *mut c_void, &mut q2s as *mut _ as *mut c_void,
@@ -723,12 +713,12 @@ impl RankState {
                                 &mut nq as *mut _ as *mut c_void, &mut cbs as *mut _ as *mut c_void,
                                 &mut mb as *mut _ as *mut c_void, &mut mg as *mut _ as *mut c_void,
                             ];
-                            unsafe { k.qsa_indexer_score_f16.launch((2048, m as u32, 1), (128, 1, 1), 0, s, &mut params)?; }
+                            unsafe { k.qsa_indexer_score_f16.launch((8192, m as u32, 1), (128, 1, 1), 0, s, &mut params)?; }
                         }
                         {
                             let mut sco = sc.qsa_scores.ptr; let mut qp = sc.positions.ptr;
                             let mut qng = sc.qsa_num_groups.ptr; let mut oi = sc.qsa_topk.ptr;
-                            let mut nq = m; let mut mg = 8192i32; let mut bg = 512i32; let mut ow = 2051i32;
+                            let mut nq = m; let mut mg = 32768i32; let mut bg = 512i32; let mut ow = 2051i32;
                             let mut params = [
                                 &mut sco as *mut _ as *mut c_void, &mut qp as *mut _ as *mut c_void,
                                 &mut qng as *mut _ as *mut c_void, &mut oi as *mut _ as *mut c_void,
@@ -771,7 +761,7 @@ impl RankState {
                             &mut bs as *mut _ as *mut c_void, &mut mb as *mut _ as *mut c_void,
                             &mut ks as *mut _ as *mut c_void, &mut vs as *mut _ as *mut c_void, &mut asc as *mut _ as *mut c_void,
                         ];
-                        unsafe { k.qsa_fp8_causal_attn_decode_f16.launch((QSA_HQ_LOCAL as u32, m as u32, 1), (128, 1, 1), 64, s, &mut params)?; }
+                        unsafe { k.qsa_fp8_causal_attn_decode_f16.launch((2, m as u32, 1), (128, 1, 1), 0, s, &mut params)?; }
                     }
                     k.linear_f16_k2048_m8_packed(s, sc.qsa_ao.ptr, qw.o_proj_packed.ptr, sc.blk_out.ptr, attn_peer_dst, m, H_DIM as i32)?;
                     qsa_idx += 1;
@@ -787,7 +777,7 @@ impl RankState {
             }
 
             // mlp_hc: combine pending attn + norm -> down_silu_inj -> up_mix
-            Self::run_hc(k, s, &lw.mlp_hc, sc, sc.peer_recv_blk.ptr + Self::blk_slot_off(seq) as u64, seq, has_pending, m, eps, &mut self.hc_bar_counter)?;
+            Self::run_hc(k, s, &lw.mlp_hc, sc, sc.peer_recv_blk.ptr + Self::blk_slot_off(seq) as u64, seq, has_pending, m, eps)?;
             if l == 0 {
                 dump_stat("L0_h_after_attn", &sc.h_buf, (m as usize) * HC_DIM, self.rank, s)?;
                 dump_stat("L0_mlp_xn", &sc.xn_buf, (m as usize) * HC_DIM, self.rank, s)?;
@@ -851,7 +841,7 @@ impl RankState {
                     &mut mm as *mut _ as *mut c_void, &mut hd as *mut _ as *mut c_void, &mut il as *mut _ as *mut c_void,
                     &mut n_rc as *mut _ as *mut c_void,
                 ];
-                unsafe { k.moe_nvfp4_w2_shared_grouped_p2p_m8.launch(((H_DIM / 16) as u32, (1 + n_rc) as u32, 1), (128, 1, 1), 4100, s, &mut params)?; }
+                unsafe { k.moe_nvfp4_w2_shared_grouped_p2p_m8.launch(((H_DIM / 16) as u32, (1 + n_rc) as u32, 1), (128, 1, 1), 5120, s, &mut params)?; }
             }
             k.p2p_signal(s, self.peer_flag_ptr, seq)?;
             has_pending = true;
@@ -864,19 +854,8 @@ impl RankState {
         }
 
         // 3. Final hyper_connection_mixer
-        Self::run_hc(k, s, &w.final_hc, sc, sc.peer_recv_blk.ptr + Self::blk_slot_off(seq) as u64, seq, has_pending, m, eps, &mut self.hc_bar_counter)?;
+        Self::run_hc(k, s, &w.final_hc, sc, sc.peer_recv_blk.ptr + Self::blk_slot_off(seq) as u64, seq, has_pending, m, eps)?;
         dump_stat("L39_final_h", &sc.blk_in, (m as usize) * H_DIM, self.rank, s)?;
-        if trace && self.rank == 0 {
-            s.sync()?;
-            let mut buf = vec![0u16; (m as usize) * H_DIM];
-            sc.blk_in.copy_to_host(&mut buf)?;
-            let bytes: Vec<u8> = buf.iter().flat_map(|x| x.to_le_bytes()).collect();
-            let _ = std::fs::write("/dev/shm/rs_final_h.bin", bytes);
-            let mut hbuf = vec![0u16; (m as usize) * HC_DIM];
-            sc.h_buf.copy_to_host(&mut hbuf)?;
-            let hbytes: Vec<u8> = hbuf.iter().flat_map(|x| x.to_le_bytes()).collect();
-            let _ = std::fs::write("/dev/shm/rs_h_l39.bin", hbytes);
-        }
 
         // 4. Persistent TP=2 LM Head (exact FP16 logits for sampling/logprobs, or fast argmax!)
         if compute_logits {
@@ -1035,7 +1014,6 @@ impl RankState {
         let s = &self.stream;
         let w = &self.weights;
         let sc = &self.scratch;
-        let use_bm32 = m <= 768;
         let eps = EPS;
         let mut seq = self.seq_counter;
         let mut has_pending = false;
@@ -1099,10 +1077,6 @@ impl RankState {
             let hc_ks = if m <= 128 { 8 } else if m <= 512 { 4 } else if m <= 1024 { 2 } else { 1 };
             if hc_ks == 1 {
                 k.linear_f16(s, sc.xn_buf.ptr, hc.down_inj_w.ptr, sc.hc_down_raw.ptr, 0, m, n_comb, HC_DIM as i32)?;
-            } else {
-                k.linear_f16_splitk(s, sc.xn_buf.ptr, hc.down_inj_w.ptr, sc.hc_down_raw.ptr, sc.gemm_splitk_buf.ptr, m, n_comb, HC_DIM as i32, hc_ks)?;
-            }
-            {
                 let mut comb = sc.hc_down_raw.ptr; let mut dn = sc.hc_down.ptr;
                 let mut io = io_ptr; let mut mm = m; let mut nc = n_comb;
                 let mut params = [
@@ -1110,16 +1084,44 @@ impl RankState {
                     &mut io as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void, &mut nc as *mut _ as *mut c_void,
                 ];
                 unsafe { k.hc_split_silu_inj_f16.launch((m as u32, 1, 1), (288, 1, 1), 0, s, &mut params)?; }
+            } else {
+                {
+                    let mut a = sc.xn_buf.ptr; let mut b = hc.down_inj_w.ptr; let mut p = sc.gemm_splitk_buf.ptr;
+                    let mut mm = m; let mut nc = n_comb; let mut kk = HC_DIM as i32; let mut ks = hc_ks;
+                    let mut params = [
+                        &mut a as *mut _ as *mut c_void, &mut b as *mut _ as *mut c_void, &mut p as *mut _ as *mut c_void,
+                        &mut mm as *mut _ as *mut c_void, &mut nc as *mut _ as *mut c_void,
+                        &mut kk as *mut _ as *mut c_void, &mut ks as *mut _ as *mut c_void,
+                    ];
+                    if m <= 16 {
+                        let gx = ((n_comb + 31) / 32) as u32;
+                        unsafe { k.gemm_fp16_hmma_m16_splitk.launch((gx, hc_ks as u32, 1), (128, 1, 1), 13824, s, &mut params)?; }
+                    } else {
+                        let gx = ((n_comb + 63) / 64) as u32;
+                        let gy = ((m + 63) / 64) as u32;
+                        unsafe { k.gemm_fp16_hmma_64x64_splitk.launch((gx, gy, hc_ks as u32), (128, 1, 1), 20480, s, &mut params)?; }
+                    }
+                }
+                {
+                    let mut sp = sc.gemm_splitk_buf.ptr; let mut dn = sc.hc_down.ptr;
+                    let mut io = io_ptr; let mut mm = m; let mut nc = n_comb; let mut ks = hc_ks;
+                    let mut params = [
+                        &mut sp as *mut _ as *mut c_void, &mut dn as *mut _ as *mut c_void,
+                        &mut io as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void,
+                        &mut nc as *mut _ as *mut c_void, &mut ks as *mut _ as *mut c_void,
+                    ];
+                    unsafe { k.hc_down_reduce_silu_inj_f16.launch((m as u32, 1, 1), (288, 1, 1), 0, s, &mut params)?; }
+                }
             }
-            k.linear_f16(s, sc.hc_down.ptr, hc.up_w.ptr, sc.hc_up_raw.ptr, 0, m, HC_DIM as i32, HC_RANK as i32)?;
             {
-                let mut ur = sc.hc_up_raw.ptr; let mut xn = sc.xn_buf.ptr;
-                let mut bo = sc.blk_in.ptr; let mut mm = m;
+                let mut dn = sc.hc_down.ptr; let mut uw = hc.up_w.ptr;
+                let mut xn = sc.xn_buf.ptr; let mut bo = sc.blk_in.ptr; let mut mm = m;
                 let mut params = [
-                    &mut ur as *mut _ as *mut c_void, &mut xn as *mut _ as *mut c_void,
-                    &mut bo as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void,
+                    &mut dn as *mut _ as *mut c_void, &mut uw as *mut _ as *mut c_void,
+                    &mut xn as *mut _ as *mut c_void, &mut bo as *mut _ as *mut c_void,
+                    &mut mm as *mut _ as *mut c_void,
                 ];
-                unsafe { k.hc_up_sigmoid_mix_f16.launch((m as u32, 8, 1), (256, 1, 1), 0, s, &mut params)?; }
+                unsafe { k.hc_up_mix_hmma_prefill.launch((((m + 31) / 32) as u32, 32, 1), (128, 1, 1), 27136, s, &mut params)?; }
             }
             ev_e(ev, 1, _t_hc, s)?;
             Ok(())
@@ -1174,18 +1176,21 @@ impl RankState {
                         &mut nkw as *mut _ as *mut c_void, &mut nqw as *mut _ as *mut c_void, &mut ncw as *mut _ as *mut c_void,
                         &mut gv as *mut _ as *mut c_void, &mut ci as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
                     ];
-                    unsafe { k.ple_gate_norm_f16.launch((m as u32, 4, 1), (256, 1, 1), 96, s, &mut params)?; }
+                    unsafe { k.ple_gate_norm_f16.launch((m as u32, 4, 1), (256, 1, 1), 128, s, &mut params)?; }
                 }
                 {
                     let mut ci = sc.ple_ci.ptr; let mut gv = sc.ple_gv.ptr; let mut cw = ple.conv1d_w.ptr;
-                    let mut cs = sc.ple_conv_state.ptr + (seq_slot * HC_DIM * 9 * 2) as u64; let mut csnap: CUdeviceptr = 0; let mut hio = sc.h_buf.ptr;
-                    let mut tl = m; let mut upd = 1i32; let mut sslots: CUdeviceptr = 0;
+                    let mut cs = sc.ple_conv_state.ptr + (seq_slot * HC_DIM * 9 * 2) as u64;
+                    let mut hio = sc.h_buf.ptr; let mut tl = m;
                     let mut params = [
                         &mut ci as *mut _ as *mut c_void, &mut gv as *mut _ as *mut c_void, &mut cw as *mut _ as *mut c_void,
-                        &mut cs as *mut _ as *mut c_void, &mut csnap as *mut _ as *mut c_void, &mut hio as *mut _ as *mut c_void,
-                        &mut tl as *mut _ as *mut c_void, &mut upd as *mut _ as *mut c_void, &mut sslots as *mut _ as *mut c_void,
+                        &mut cs as *mut _ as *mut c_void, &mut hio as *mut _ as *mut c_void, &mut tl as *mut _ as *mut c_void,
                     ];
-                    unsafe { k.ple_dilated_conv_add_f16.launch(((HC_DIM as u32) / 256, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
+                    unsafe { k.ple_dilated_conv_add_prefill_f16.launch((m as u32, 4, 1), (256, 1, 1), 0, s, &mut params)?; }
+                    let mut up = [
+                        &mut ci as *mut _ as *mut c_void, &mut cs as *mut _ as *mut c_void, &mut tl as *mut _ as *mut c_void,
+                    ];
+                    unsafe { k.ple_update_conv_state_f16.launch(((HC_DIM as u32) / 256, 1, 1), (256, 1, 1), 0, s, &mut up)?; }
                 }
                 ev_e(&mut ev, 11, _t_ple, s)?;
             }
@@ -1216,77 +1221,131 @@ impl RankState {
                     let _t_gp = ev_s(&ev, s)?;
                     k.linear_f16(s, sc.blk_in.ptr, gw.in_qkvzab_w.ptr, sc.gdn_qkvzab.ptr, 0, m, 6176, H_DIM as i32)?;
                     ev_e(&mut ev, 2, _t_gp, s)?;
-                    let _t_gc = ev_s(&ev, s)?;
-                    {
-                        let mut qi = sc.gdn_qkvzab.ptr; let mut cw = gw.conv1d_w.ptr;
-                        let mut cs = sc.gdn_conv_states[gdn_idx].ptr + (seq_slot * GDN_QKV_LOCAL * 3 * 2) as u64;
-                        let mut al = gw.a_log.ptr; let mut dt = gw.dt_bias.ptr;
-                        let mut qn = sc.gdn_q_norm.ptr; let mut kn = sc.gdn_k_norm.ptr;
-                        let mut vb = sc.gdn_v_buf.ptr; let mut gb = sc.gdn_g_buf.ptr; let mut bb = sc.gdn_b_buf.ptr;
-                        let mut tl = m; let mut hk = GDN_HK_LOCAL as i32; let mut hv = GDN_HV_LOCAL as i32;
-                        let mut ist = 6176i32; let mut ao = 6144i32; let mut bo = 6160i32; let mut e = eps;
-                        let mut params = [
-                            &mut qi as *mut _ as *mut c_void, &mut cw as *mut _ as *mut c_void,
-                            &mut cs as *mut _ as *mut c_void, &mut al as *mut _ as *mut c_void, &mut dt as *mut _ as *mut c_void,
-                            &mut qn as *mut _ as *mut c_void, &mut kn as *mut _ as *mut c_void,
-                            &mut vb as *mut _ as *mut c_void, &mut gb as *mut _ as *mut c_void, &mut bb as *mut _ as *mut c_void,
-                            &mut tl as *mut _ as *mut c_void, &mut hk as *mut _ as *mut c_void, &mut hv as *mut _ as *mut c_void,
-                            &mut ist as *mut _ as *mut c_void, &mut ao as *mut _ as *mut c_void, &mut bo as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
-                        ];
-                        unsafe { k.gdn_chunk_prep_qkv_gate_f16.launch((((m + 3) / 4) as u32, (2 * GDN_HK_LOCAL + GDN_HV_LOCAL) as u32, 1), (128, 1, 1), 32, s, &mut params)?; }
+                    if m <= 32 {
+                        let _t_gc = ev_s(&ev, s)?;
+                        {
+                            let mut qi = sc.gdn_qkvzab.ptr; let mut cw = gw.conv1d_w.ptr;
+                            let mut cs = sc.gdn_conv_states[gdn_idx].ptr + (seq_slot * GDN_QKV_LOCAL * 3 * 2) as u64;
+                            let mut snap: CUdeviceptr = 0;
+                            let mut qo = sc.gdn_qkv_c.ptr; let mut tl = m; let mut ch = GDN_QKV_LOCAL as i32;
+                            let mut ist = 6176i32; let mut upd = 1i32; let mut sslots: CUdeviceptr = 0;
+                            let mut params = [
+                                &mut qi as *mut _ as *mut c_void, &mut cw as *mut _ as *mut c_void,
+                                &mut cs as *mut _ as *mut c_void, &mut snap as *mut _ as *mut c_void,
+                                &mut qo as *mut _ as *mut c_void, &mut tl as *mut _ as *mut c_void,
+                                &mut ch as *mut _ as *mut c_void, &mut ist as *mut _ as *mut c_void,
+                                &mut upd as *mut _ as *mut c_void, &mut sslots as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.gdn_conv1d_silu_f16.launch(((GDN_QKV_LOCAL as u32 + 255) / 256, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
+                        }
+                        ev_e(&mut ev, 3, _t_gc, s)?;
+                        let _t_gcore = ev_s(&ev, s)?;
+                        {
+                            let mut qo = sc.gdn_qkv_c.ptr; let mut z = sc.gdn_qkvzab.ptr + 4096 * 2;
+                            let mut a = sc.gdn_qkvzab.ptr + 6144 * 2; let mut b = sc.gdn_qkvzab.ptr + 6160 * 2;
+                            let mut al = gw.a_log.ptr; let mut dt = gw.dt_bias.ptr; let mut nw = gw.norm_w.ptr;
+                            let mut ssm = sc.gdn_ssm_states[gdn_idx].ptr + (seq_slot * GDN_HV_LOCAL * GDN_D * GDN_D * 4) as u64;
+                            let mut snap: CUdeviceptr = 0;
+                            let mut out = sc.gdn_y.ptr; let mut tl = m;
+                            let mut hk = GDN_HK_LOCAL as i32; let mut hv = GDN_HV_LOCAL as i32;
+                            let mut abst = 6176i32; let mut upd = 1i32; let mut e = eps; let mut sslots: CUdeviceptr = 0;
+                            let mut params = [
+                                &mut qo as *mut _ as *mut c_void, &mut z as *mut _ as *mut c_void,
+                                &mut a as *mut _ as *mut c_void, &mut b as *mut _ as *mut c_void,
+                                &mut al as *mut _ as *mut c_void, &mut dt as *mut _ as *mut c_void,
+                                &mut nw as *mut _ as *mut c_void, &mut ssm as *mut _ as *mut c_void,
+                                &mut snap as *mut _ as *mut c_void, &mut out as *mut _ as *mut c_void,
+                                &mut tl as *mut _ as *mut c_void, &mut hk as *mut _ as *mut c_void,
+                                &mut hv as *mut _ as *mut c_void, &mut abst as *mut _ as *mut c_void,
+                                &mut upd as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
+                                &mut sslots as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.gdn_delta_rule_gated_norm_f16.launch(((GDN_HV_LOCAL * 16) as u32, 1, 1), (128, 1, 1), 2048, s, &mut params)?; }
+                        }
+                        {
+                            let mut y = sc.gdn_y.ptr; let mut z = sc.gdn_qkvzab.ptr + 4096 * 2; let mut nw = gw.norm_w.ptr;
+                            let mut hv = GDN_HV_LOCAL as i32; let mut zst = 6176i32; let mut e = eps;
+                            let mut params = [
+                                &mut y as *mut _ as *mut c_void, &mut z as *mut _ as *mut c_void,
+                                &mut nw as *mut _ as *mut c_void, &mut hv as *mut _ as *mut c_void,
+                                &mut zst as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.gdn_rmsnorm_gated_inplace_f16.launch((GDN_HV_LOCAL as u32, m as u32, 1), (128, 1, 1), 32, s, &mut params)?; }
+                        }
+                        ev_e(&mut ev, 4, _t_gcore, s)?;
+                    } else {
+                        let _t_gc = ev_s(&ev, s)?;
+                        {
+                            let mut qi = sc.gdn_qkvzab.ptr; let mut cw = gw.conv1d_w.ptr;
+                            let mut cs = sc.gdn_conv_states[gdn_idx].ptr + (seq_slot * GDN_QKV_LOCAL * 3 * 2) as u64;
+                            let mut al = gw.a_log.ptr; let mut dt = gw.dt_bias.ptr;
+                            let mut qn = sc.gdn_q_norm.ptr; let mut kn = sc.gdn_k_norm.ptr;
+                            let mut vb = sc.gdn_v_buf.ptr; let mut gb = sc.gdn_g_buf.ptr; let mut bb = sc.gdn_b_buf.ptr;
+                            let mut tl = m; let mut hk = GDN_HK_LOCAL as i32; let mut hv = GDN_HV_LOCAL as i32;
+                            let mut ist = 6176i32; let mut ao = 6144i32; let mut bo = 6160i32; let mut e = eps;
+                            let mut params = [
+                                &mut qi as *mut _ as *mut c_void, &mut cw as *mut _ as *mut c_void,
+                                &mut cs as *mut _ as *mut c_void, &mut al as *mut _ as *mut c_void, &mut dt as *mut _ as *mut c_void,
+                                &mut qn as *mut _ as *mut c_void, &mut kn as *mut _ as *mut c_void,
+                                &mut vb as *mut _ as *mut c_void, &mut gb as *mut _ as *mut c_void, &mut bb as *mut _ as *mut c_void,
+                                &mut tl as *mut _ as *mut c_void, &mut hk as *mut _ as *mut c_void, &mut hv as *mut _ as *mut c_void,
+                                &mut ist as *mut _ as *mut c_void, &mut ao as *mut _ as *mut c_void, &mut bo as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.gdn_chunk_prep_qkv_gate_f16.launch((((m + 3) / 4) as u32, (2 * GDN_HK_LOCAL + GDN_HV_LOCAL) as u32, 1), (128, 1, 1), 32, s, &mut params)?; }
+                        }
+                        {
+                            let mut qi = sc.gdn_qkvzab.ptr; let mut cs = sc.gdn_conv_states[gdn_idx].ptr + (seq_slot * GDN_QKV_LOCAL * 3 * 2) as u64;
+                            let mut tl = m; let mut ch = GDN_QKV_LOCAL as i32; let mut ist = 6176i32;
+                            let mut params = [
+                                &mut qi as *mut _ as *mut c_void, &mut cs as *mut _ as *mut c_void,
+                                &mut tl as *mut _ as *mut c_void, &mut ch as *mut _ as *mut c_void, &mut ist as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.gdn_update_conv_state_f16.launch((((GDN_QKV_LOCAL + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
+                        }
+                        ev_e(&mut ev, 3, _t_gc, s)?;
+                        let _t_gcore = ev_s(&ev, s)?;
+                        {
+                            let mut qn = sc.gdn_q_norm.ptr; let mut kn = sc.gdn_k_norm.ptr;
+                            let mut gb = sc.gdn_g_buf.ptr; let mut bb = sc.gdn_b_buf.ptr;
+                            let mut ab = sc.gdn_a_bar.ptr; let mut po = sc.gdn_p_out.ptr;
+                            let mut tl = m; let mut hk = GDN_HK_LOCAL as i32; let mut hv = GDN_HV_LOCAL as i32;
+                            let mut params = [
+                                &mut qn as *mut _ as *mut c_void, &mut kn as *mut _ as *mut c_void,
+                                &mut gb as *mut _ as *mut c_void, &mut bb as *mut _ as *mut c_void,
+                                &mut ab as *mut _ as *mut c_void, &mut po as *mut _ as *mut c_void,
+                                &mut tl as *mut _ as *mut c_void, &mut hk as *mut _ as *mut c_void, &mut hv as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.gdn_chunk_prep_ap_sm70_f16.launch((((m + 63) / 64) as u32, GDN_HK_LOCAL as u32, 1), (256, 1, 1), 35328, s, &mut params)?; }
+                        }
+                        {
+                            let mut qn = sc.gdn_q_norm.ptr; let mut kn = sc.gdn_k_norm.ptr;
+                            let mut vb = sc.gdn_v_buf.ptr; let mut ab = sc.gdn_a_bar.ptr;
+                            let mut po = sc.gdn_p_out.ptr; let mut gb = sc.gdn_g_buf.ptr;
+                            let mut ssm = sc.gdn_ssm_states[gdn_idx].ptr + (seq_slot * GDN_HV_LOCAL * GDN_D * GDN_D * 4) as u64; let mut of = sc.gdn_o_f32.ptr;
+                            let mut tl = m; let mut hk = GDN_HK_LOCAL as i32; let mut hv = GDN_HV_LOCAL as i32;
+                            let mut params = [
+                                &mut qn as *mut _ as *mut c_void, &mut kn as *mut _ as *mut c_void,
+                                &mut vb as *mut _ as *mut c_void, &mut ab as *mut _ as *mut c_void,
+                                &mut po as *mut _ as *mut c_void, &mut gb as *mut _ as *mut c_void,
+                                &mut ssm as *mut _ as *mut c_void, &mut of as *mut _ as *mut c_void,
+                                &mut tl as *mut _ as *mut c_void, &mut hk as *mut _ as *mut c_void, &mut hv as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.gdn_chunk_recurrent_sm70_f32.launch(((GDN_HV_LOCAL * 4) as u32, 1, 1), (256, 1, 1), 65152, s, &mut params)?; }
+                        }
+                        {
+                            let mut of = sc.gdn_o_f32.ptr; let mut z = sc.gdn_qkvzab.ptr + 4096 * 2;
+                            let mut nw = gw.norm_w.ptr; let mut yo = sc.gdn_y.ptr;
+                            let mut tl = m; let mut hv = GDN_HV_LOCAL as i32; let mut zst = 6176i32; let mut e = eps;
+                            let mut params = [
+                                &mut of as *mut _ as *mut c_void, &mut z as *mut _ as *mut c_void,
+                                &mut nw as *mut _ as *mut c_void, &mut yo as *mut _ as *mut c_void,
+                                &mut tl as *mut _ as *mut c_void, &mut hv as *mut _ as *mut c_void,
+                                &mut zst as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
+                            ];
+                            unsafe { k.gdn_chunk_gated_rmsnorm_f16.launch((GDN_HV_LOCAL as u32, m as u32, 1), (128, 1, 1), 32, s, &mut params)?; }
+                        }
+                        ev_e(&mut ev, 4, _t_gcore, s)?;
                     }
-                    {
-                        let mut qi = sc.gdn_qkvzab.ptr; let mut cs = sc.gdn_conv_states[gdn_idx].ptr + (seq_slot * GDN_QKV_LOCAL * 3 * 2) as u64;
-                        let mut tl = m; let mut ch = GDN_QKV_LOCAL as i32; let mut ist = 6176i32;
-                        let mut params = [
-                            &mut qi as *mut _ as *mut c_void, &mut cs as *mut _ as *mut c_void,
-                            &mut tl as *mut _ as *mut c_void, &mut ch as *mut _ as *mut c_void, &mut ist as *mut _ as *mut c_void,
-                        ];
-                        unsafe { k.gdn_update_conv_state_f16.launch((((GDN_QKV_LOCAL + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
-                    }
-                    ev_e(&mut ev, 3, _t_gc, s)?;
-                    let _t_gcore = ev_s(&ev, s)?;
-                    {
-                        let mut qn = sc.gdn_q_norm.ptr; let mut kn = sc.gdn_k_norm.ptr;
-                        let mut gb = sc.gdn_g_buf.ptr; let mut bb = sc.gdn_b_buf.ptr;
-                        let mut ab = sc.gdn_a_bar.ptr; let mut po = sc.gdn_p_out.ptr;
-                        let mut tl = m; let mut hk = GDN_HK_LOCAL as i32; let mut hv = GDN_HV_LOCAL as i32;
-                        let mut params = [
-                            &mut qn as *mut _ as *mut c_void, &mut kn as *mut _ as *mut c_void,
-                            &mut gb as *mut _ as *mut c_void, &mut bb as *mut _ as *mut c_void,
-                            &mut ab as *mut _ as *mut c_void, &mut po as *mut _ as *mut c_void,
-                            &mut tl as *mut _ as *mut c_void, &mut hk as *mut _ as *mut c_void, &mut hv as *mut _ as *mut c_void,
-                        ];
-                        unsafe { k.gdn_chunk_prep_ap_sm70_f16.launch((((m + 63) / 64) as u32, GDN_HK_LOCAL as u32, 1), (256, 1, 1), 35328, s, &mut params)?; }
-                    }
-                    {
-                        let mut qn = sc.gdn_q_norm.ptr; let mut kn = sc.gdn_k_norm.ptr;
-                        let mut vb = sc.gdn_v_buf.ptr; let mut ab = sc.gdn_a_bar.ptr;
-                        let mut po = sc.gdn_p_out.ptr; let mut gb = sc.gdn_g_buf.ptr;
-                        let mut ssm = sc.gdn_ssm_states[gdn_idx].ptr + (seq_slot * GDN_HV_LOCAL * GDN_D * GDN_D * 4) as u64; let mut of = sc.gdn_o_f32.ptr;
-                        let mut tl = m; let mut hk = GDN_HK_LOCAL as i32; let mut hv = GDN_HV_LOCAL as i32;
-                        let mut params = [
-                            &mut qn as *mut _ as *mut c_void, &mut kn as *mut _ as *mut c_void,
-                            &mut vb as *mut _ as *mut c_void, &mut ab as *mut _ as *mut c_void,
-                            &mut po as *mut _ as *mut c_void, &mut gb as *mut _ as *mut c_void,
-                            &mut ssm as *mut _ as *mut c_void, &mut of as *mut _ as *mut c_void,
-                            &mut tl as *mut _ as *mut c_void, &mut hk as *mut _ as *mut c_void, &mut hv as *mut _ as *mut c_void,
-                        ];
-                        unsafe { k.gdn_chunk_recurrent_sm70_f32.launch(((GDN_HV_LOCAL * 4) as u32, 1, 1), (256, 1, 1), 61056, s, &mut params)?; }
-                    }
-                    {
-                        let mut of = sc.gdn_o_f32.ptr; let mut z = sc.gdn_qkvzab.ptr + 4096 * 2;
-                        let mut nw = gw.norm_w.ptr; let mut yo = sc.gdn_y.ptr;
-                        let mut tl = m; let mut hv = GDN_HV_LOCAL as i32; let mut zst = 6176i32; let mut e = eps;
-                        let mut params = [
-                            &mut of as *mut _ as *mut c_void, &mut z as *mut _ as *mut c_void,
-                            &mut nw as *mut _ as *mut c_void, &mut yo as *mut _ as *mut c_void,
-                            &mut tl as *mut _ as *mut c_void, &mut hv as *mut _ as *mut c_void,
-                            &mut zst as *mut _ as *mut c_void, &mut e as *mut _ as *mut c_void,
-                        ];
-                        unsafe { k.gdn_chunk_gated_rmsnorm_f16.launch((GDN_HV_LOCAL as u32, m as u32, 1), (128, 1, 1), 32, s, &mut params)?; }
-                    }
-                    ev_e(&mut ev, 4, _t_gcore, s)?;
                     let _t_go = ev_s(&ev, s)?;
                     if m > 16 {
                         k.linear_f16(s, sc.gdn_y.ptr, gw.out_proj_w.ptr, sc.blk_out.ptr, 0, m, H_DIM as i32, GDN_Z_LOCAL as i32)?;
@@ -1339,10 +1398,16 @@ impl RankState {
                             &mut qks as *mut _ as *mut c_void,
                         ];
                         unsafe { k.qsa_indexer_prep_f16.launch((m as u32, 5, 1), (128, 1, 1), 528, s, &mut params)?; }
+                        let mut rksnap: CUdeviceptr = 0;
+                        let mut sslots: CUdeviceptr = 0;
+                        let mut tps = 0i32;
+                        let mut upd = 1i32;
                         let mut rp = [
                             &mut ik_in as *mut _ as *mut c_void, &mut pos as *mut _ as *mut c_void,
-                            &mut rkc as *mut _ as *mut c_void, &mut q2s as *mut _ as *mut c_void,
+                            &mut rkc as *mut _ as *mut c_void, &mut rksnap as *mut _ as *mut c_void,
+                            &mut q2s as *mut _ as *mut c_void, &mut sslots as *mut _ as *mut c_void,
                             &mut nt as *mut _ as *mut c_void, &mut qks as *mut _ as *mut c_void,
+                            &mut tps as *mut _ as *mut c_void, &mut upd as *mut _ as *mut c_void,
                         ];
                         unsafe { k.qsa_update_raw_k_ring_f16.launch((1, 1, 1), (128, 1, 1), 0, s, &mut rp)?; }
                     }
@@ -1363,35 +1428,46 @@ impl RankState {
                             &mut bs as *mut _ as *mut c_void, &mut mb as *mut _ as *mut c_void,
                             &mut ks as *mut _ as *mut c_void, &mut vs as *mut _ as *mut c_void, &mut asc as *mut _ as *mut c_void,
                         ];
-                        unsafe { k.qsa_fp8_causal_flash_hmma_f16.launch((((m + 15) / 16) as u32, ((QSA_HQ_LOCAL + 1) / 2) as u32, 1), (256, 1, 1), 39424, s, &mut params)?; }
+                        unsafe { k.qsa_fp8_causal_flash_hmma_f16.launch((((m + 15) / 16) as u32, ((QSA_HQ_LOCAL + 1) / 2) as u32, 1), (256, 1, 1), 45120, s, &mut params)?; }
                     } else {
-                        let max_g = ((max_kv_pos + 1) >> 2).max(1);
+                        let max_g = ((max_kv_pos + 1) >> 2).clamp(1, 32768);
                         let gx = ((max_g + 3) / 4) as u32;
-                        {
-                            let mut iq = sc.qsa_iq.ptr; let mut ckc = sc.qsa_comp_k_caches[qsa_idx].ptr;
-                            let mut bt = sc.qsa_block_table.ptr; let mut q2s = sc.q_to_seq.ptr;
-                            let mut qng = sc.qsa_num_groups.ptr; let mut sco = sc.qsa_scores.ptr;
-                            let mut nq = m; let mut cbs = (QSA_BLOCK_SIZE / 4) as i32; let mut mb = 32i32; let mut mg = 8192i32;
-                            let mut params = [
-                                &mut iq as *mut _ as *mut c_void, &mut ckc as *mut _ as *mut c_void,
-                                &mut bt as *mut _ as *mut c_void, &mut q2s as *mut _ as *mut c_void,
-                                &mut qng as *mut _ as *mut c_void, &mut sco as *mut _ as *mut c_void,
-                                &mut nq as *mut _ as *mut c_void, &mut cbs as *mut _ as *mut c_void,
-                                &mut mb as *mut _ as *mut c_void, &mut mg as *mut _ as *mut c_void,
-                            ];
-                            let _ti1 = ev_s(&ev, s)?; unsafe { k.qsa_indexer_score_f16.launch((gx, m as u32, 1), (128, 1, 1), 0, s, &mut params)?; } ev_e(&mut ev, 13, _ti1, s)?;
-                        }
-                        {
-                            let mut sco = sc.qsa_scores.ptr; let mut qp = sc.positions.ptr;
-                            let mut qng = sc.qsa_num_groups.ptr; let mut oi = sc.qsa_topk.ptr;
-                            let mut nq = m; let mut mg = 8192i32; let mut bg = 512i32; let mut ow = 2051i32;
-                            let mut params = [
-                                &mut sco as *mut _ as *mut c_void, &mut qp as *mut _ as *mut c_void,
-                                &mut qng as *mut _ as *mut c_void, &mut oi as *mut _ as *mut c_void,
-                                &mut nq as *mut _ as *mut c_void, &mut mg as *mut _ as *mut c_void,
-                                &mut bg as *mut _ as *mut c_void, &mut ow as *mut _ as *mut c_void,
-                            ];
-                            let _ti2 = ev_s(&ev, s)?; unsafe { k.qsa_topk_groups_expand_i32.launch((m as u32, 1, 1), (256, 1, 1), 256, s, &mut params)?; } ev_e(&mut ev, 14, _ti2, s)?;
+                        let mut q_off = 0usize;
+                        let m_u = m as usize;
+                        while q_off < m_u {
+                            let sub_m = (m_u - q_off).min(64) as i32;
+                            {
+                                let mut iq = sc.qsa_iq.ptr + (q_off * 4 * 128 * 2) as u64;
+                                let mut ckc = sc.qsa_comp_k_caches[qsa_idx].ptr;
+                                let mut bt = sc.qsa_block_table.ptr;
+                                let mut q2s = sc.q_to_seq.ptr + (q_off * 4) as u64;
+                                let mut qng = sc.qsa_num_groups.ptr + (q_off * 4) as u64;
+                                let mut sco = sc.qsa_scores.ptr;
+                                let mut nq = sub_m; let mut cbs = (QSA_BLOCK_SIZE / 4) as i32; let mut mb = 32i32; let mut mg = 32768i32;
+                                let mut params = [
+                                    &mut iq as *mut _ as *mut c_void, &mut ckc as *mut _ as *mut c_void,
+                                    &mut bt as *mut _ as *mut c_void, &mut q2s as *mut _ as *mut c_void,
+                                    &mut qng as *mut _ as *mut c_void, &mut sco as *mut _ as *mut c_void,
+                                    &mut nq as *mut _ as *mut c_void, &mut cbs as *mut _ as *mut c_void,
+                                    &mut mb as *mut _ as *mut c_void, &mut mg as *mut _ as *mut c_void,
+                                ];
+                                let _ti1 = ev_s(&ev, s)?; unsafe { k.qsa_indexer_score_f16.launch((gx, sub_m as u32, 1), (128, 1, 1), 0, s, &mut params)?; } ev_e(&mut ev, 13, _ti1, s)?;
+                            }
+                            {
+                                let mut sco = sc.qsa_scores.ptr;
+                                let mut qp = sc.positions.ptr + (q_off * 4) as u64;
+                                let mut qng = sc.qsa_num_groups.ptr + (q_off * 4) as u64;
+                                let mut oi = sc.qsa_topk.ptr + (q_off * 2051 * 4) as u64;
+                                let mut nq = sub_m; let mut mg = 32768i32; let mut bg = 512i32; let mut ow = 2051i32;
+                                let mut params = [
+                                    &mut sco as *mut _ as *mut c_void, &mut qp as *mut _ as *mut c_void,
+                                    &mut qng as *mut _ as *mut c_void, &mut oi as *mut _ as *mut c_void,
+                                    &mut nq as *mut _ as *mut c_void, &mut mg as *mut _ as *mut c_void,
+                                    &mut bg as *mut _ as *mut c_void, &mut ow as *mut _ as *mut c_void,
+                                ];
+                                let _ti2 = ev_s(&ev, s)?; unsafe { k.qsa_topk_groups_expand_i32.launch((sub_m as u32, 1, 1), (256, 1, 1), 256, s, &mut params)?; } ev_e(&mut ev, 14, _ti2, s)?;
+                            }
+                            q_off += sub_m as usize;
                         }
                         {
                             let mut qo = sc.qsa_q.ptr; let mut go = sc.qsa_gate.ptr;
@@ -1441,7 +1517,7 @@ impl RankState {
                     &mut raw as *mut _ as *mut c_void, &mut lg as *mut _ as *mut c_void,
                     &mut si as *mut _ as *mut c_void, &mut ss as *mut _ as *mut c_void, &mut mm as *mut _ as *mut c_void,
                 ];
-                unsafe { k.moe_split_router_shared_swiglu_f16.launch((m as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
+                unsafe { k.moe_split_router_shared_swiglu_f16.launch((m as u32, 1, 1), (32, 1, 1), 0, s, &mut params)?; }
             }
             {
                 let mut lg = sc.moe_logits.ptr; let mut ti = sc.moe_topk_ids.ptr; let mut tw = sc.moe_topk_w.ptr; let mut mm = m;
@@ -1464,23 +1540,34 @@ impl RankState {
             }
             ev_e(&mut ev, 8, _t_mr, s)?;
             let _t_mw13 = ev_s(&ev, s)?;
-            let max_tiles = if use_bm32 { (m * 8).min(256 + (m * 8 + 31) / 32) as u32 } else { (m * 8).min(256 + (m * 8 + 63) / 64) as u32 };
+            let use_bm16 = m <= 260;
+            let use_bm32 = !use_bm16 && m <= 768;
+            let max_tiles = if use_bm16 {
+                (m * 8).min(256 + (m * 8 + 15) / 16) as u32
+            } else if use_bm32 {
+                (m * 8).min(256 + (m * 8 + 31) / 32) as u32
+            } else {
+                (m * 8).min(256 + (m * 8 + 63) / 64) as u32
+            };
             {
                 let mut offs = sc.moe_pre_offs.ptr; let mut perm = sc.moe_pre_perm.ptr;
-                let mut tw = sc.moe_topk_w.ptr;
                 let mut te = sc.moe_tile_exp.ptr; let mut ts = sc.moe_tile_start.ptr;
                 let mut tc = sc.moe_tile_count.ptr; let mut nt = sc.moe_num_tiles.ptr;
-                let mut stk = sc.moe_sorted_tok.ptr; let mut sw = sc.moe_sorted_w.ptr;
-                let mut tts = sc.moe_tok_to_sorted.ptr; let mut tot = m * 8;
+                let mut stk = sc.moe_sorted_tok.ptr; let mut tot = m * 8;
                 let mut params = [
                     &mut offs as *mut _ as *mut c_void, &mut perm as *mut _ as *mut c_void,
-                    &mut tw as *mut _ as *mut c_void, &mut te as *mut _ as *mut c_void,
-                    &mut ts as *mut _ as *mut c_void, &mut tc as *mut _ as *mut c_void,
-                    &mut nt as *mut _ as *mut c_void, &mut stk as *mut _ as *mut c_void,
-                    &mut sw as *mut _ as *mut c_void, &mut tts as *mut _ as *mut c_void, &mut tot as *mut _ as *mut c_void,
+                    &mut te as *mut _ as *mut c_void, &mut ts as *mut _ as *mut c_void,
+                    &mut tc as *mut _ as *mut c_void, &mut nt as *mut _ as *mut c_void,
+                    &mut stk as *mut _ as *mut c_void, &mut tot as *mut _ as *mut c_void,
                 ];
-                let f_pt = if use_bm32 { &k.moe_plan_tiles_prefill_bm32 } else { &k.moe_plan_tiles_prefill };
-                unsafe { f_pt.launch((1, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
+                let f_pt = if use_bm16 {
+                    &k.moe_plan_tiles_prefill_bm16
+                } else if use_bm32 {
+                    &k.moe_plan_tiles_prefill_bm32
+                } else {
+                    &k.moe_plan_tiles_prefill
+                };
+                unsafe { f_pt.launch((1, 1, 1), (256, 1, 1), 64, s, &mut params)?; }
             }
             {
                 let mut x = sc.blk_in.ptr; let mut gc = mw.gate_codes.ptr; let mut gs = mw.gate_scales.ptr;
@@ -1497,7 +1584,13 @@ impl RankState {
                     &mut stk as *mut _ as *mut c_void, &mut act as *mut _ as *mut c_void,
                     &mut il as *mut _ as *mut c_void,
                 ];
-                if use_bm32 { unsafe { k.moe_nvfp4_w13_swiglu_hmma_prefill_bm32.launch((max_tiles, (I_LOCAL / 32) as u32, 1), (128, 1, 1), 15360, s, &mut params)?; } } else { unsafe { k.moe_nvfp4_w13_swiglu_hmma_prefill.launch((max_tiles, (I_LOCAL / 32) as u32, 1), (128, 1, 1), 20480, s, &mut params)?; } }
+                if use_bm16 {
+                    unsafe { k.moe_nvfp4_w13_swiglu_hmma_prefill_bm16.launch((max_tiles, (I_LOCAL / 64) as u32, 1), (128, 1, 1), 23040, s, &mut params)?; }
+                } else if use_bm32 {
+                    unsafe { k.moe_nvfp4_w13_swiglu_hmma_prefill_bm32.launch((max_tiles, (I_LOCAL / 32) as u32, 1), (128, 1, 1), 15360, s, &mut params)?; }
+                } else {
+                    unsafe { k.moe_nvfp4_w13_swiglu_hmma_prefill.launch((max_tiles, (I_LOCAL / 32) as u32, 1), (128, 1, 1), 20480, s, &mut params)?; }
+                }
             }
             ev_e(&mut ev, 9, _t_mw13, s)?;
             let _t_mw2 = ev_s(&ev, s)?;
@@ -1514,16 +1607,22 @@ impl RankState {
                     &mut senc as *mut _ as *mut c_void,
                     &mut wt as *mut _ as *mut c_void, &mut hd as *mut _ as *mut c_void, &mut il as *mut _ as *mut c_void,
                 ];
-                if use_bm32 { unsafe { k.moe_nvfp4_w2_hmma_prefill_bm32_f16.launch((max_tiles, (H_DIM / 128) as u32, 1), (256, 1, 1), 25600, s, &mut params)?; } } else { unsafe { k.moe_nvfp4_w2_hmma_prefill_f16.launch((max_tiles, (H_DIM / 128) as u32, 1), (256, 1, 1), 30720, s, &mut params)?; } }
+                if use_bm16 {
+                    unsafe { k.moe_nvfp4_w2_hmma_prefill_bm16_f16.launch((max_tiles, (H_DIM / 128) as u32, 1), (128, 1, 1), 23040, s, &mut params)?; }
+                } else if use_bm32 {
+                    unsafe { k.moe_nvfp4_w2_hmma_prefill_bm32_f16.launch((max_tiles, (H_DIM / 128) as u32, 1), (256, 1, 1), 25600, s, &mut params)?; }
+                } else {
+                    unsafe { k.moe_nvfp4_w2_hmma_prefill_f16.launch((max_tiles, (H_DIM / 128) as u32, 1), (256, 1, 1), 30720, s, &mut params)?; }
+                }
             }
             k.linear_f16(s, sc.moe_sh_inter_pre.ptr, mw.sh_down_w.ptr, sc.moe_sh_out_pre.ptr, 0, m, H_DIM as i32, I_LOCAL as i32)?;
             {
-                let mut wt = sc.moe_w2_tmp.ptr; let mut tts = sc.moe_tok_to_sorted.ptr;
+                let mut wt = sc.moe_w2_tmp.ptr;
                 let mut tw = sc.moe_topk_w.ptr; let mut so = sc.moe_sh_out_pre.ptr;
                 let mut ss = sc.moe_sh_sig_pre.ptr; let mut lo = sc.blk_out.ptr;
                 let mut po = if m > 16 { 0u64 } else { moe_peer_dst }; let mut mm = m; let mut hd = H_DIM as i32;
                 let mut params = [
-                    &mut wt as *mut _ as *mut c_void, &mut tts as *mut _ as *mut c_void, &mut tw as *mut _ as *mut c_void,
+                    &mut wt as *mut _ as *mut c_void, &mut tw as *mut _ as *mut c_void,
                     &mut so as *mut _ as *mut c_void, &mut ss as *mut _ as *mut c_void,
                     &mut lo as *mut _ as *mut c_void, &mut po as *mut _ as *mut c_void,
                     &mut mm as *mut _ as *mut c_void, &mut hd as *mut _ as *mut c_void,
@@ -1658,7 +1757,7 @@ impl RankState {
                     &mut gp as *mut _ as *mut c_void, &mut gc as *mut _ as *mut c_void,
                     &mut mm as *mut _ as *mut c_void,
                 ];
-                unsafe { k.hc_down_silu_inj_m8_packed.launch((n_tiles, 2, 1), (256, 1, 1), 8196, s, &mut params)?; }
+                unsafe { k.hc_down_silu_inj_m8_packed.launch((n_tiles, 2, 1), (256, 1, 1), 9232, s, &mut params)?; }
             }
             ev_e(ev, 3, e1, s)?;
             let e2 = ev_s(s)?;
@@ -1670,7 +1769,7 @@ impl RankState {
                     &mut xn as *mut _ as *mut c_void, &mut bo as *mut _ as *mut c_void,
                     &mut mm as *mut _ as *mut c_void,
                 ];
-                unsafe { k.hc_up_mix_m8_packed.launch((128, 1, 1), (256, 1, 1), 8192, s, &mut params)?; }
+                unsafe { k.hc_up_mix_m8_packed.launch((128, 1, 1), (256, 1, 1), 9472, s, &mut params)?; }
             }
             ev_e(ev, 4, e2, s)?;
             Ok(())
@@ -1880,7 +1979,7 @@ impl RankState {
                             &mut bs as *mut _ as *mut c_void, &mut mb as *mut _ as *mut c_void,
                             &mut ks as *mut _ as *mut c_void, &mut vs as *mut _ as *mut c_void, &mut asc as *mut _ as *mut c_void,
                         ];
-                        unsafe { k.qsa_fp8_causal_attn_decode_f16.launch((QSA_HQ_LOCAL as u32, m as u32, 1), (128, 1, 1), 64, s, &mut params)?; }
+                        unsafe { k.qsa_fp8_causal_attn_decode_f16.launch((2, m as u32, 1), (128, 1, 1), 0, s, &mut params)?; }
                     }
                     ev_e(ev, 8, e_qc, s)?;
 
@@ -1962,7 +2061,7 @@ impl RankState {
                     &mut mm as *mut _ as *mut c_void, &mut hd as *mut _ as *mut c_void, &mut il as *mut _ as *mut c_void,
                     &mut n_rc as *mut _ as *mut c_void,
                 ];
-                unsafe { k.moe_nvfp4_w2_shared_grouped_p2p_m8.launch(((H_DIM / 16) as u32, (1 + n_rc) as u32, 1), (128, 1, 1), 4100, s, &mut params)?; }
+                unsafe { k.moe_nvfp4_w2_shared_grouped_p2p_m8.launch(((H_DIM / 16) as u32, (1 + n_rc) as u32, 1), (128, 1, 1), 5120, s, &mut params)?; }
             }
             k.p2p_signal(s, self.peer_flag_ptr, seq)?;
             ev_e(ev, 12, e_mw2, s)?;
@@ -2027,7 +2126,6 @@ impl RankState {
         has_pending: bool,
         m: i32,
         eps: f32,
-        _bar_counter: &mut u32,
     ) -> Result<(), String> {
         if has_pending {
             let mut hio = sc.h_buf.ptr; let mut xn = sc.xn_buf.ptr;
@@ -2065,7 +2163,7 @@ impl RankState {
                 &mut gp as *mut _ as *mut c_void, &mut gc as *mut _ as *mut c_void,
                 &mut mm as *mut _ as *mut c_void,
             ];
-            unsafe { k.hc_down_silu_inj_m8_packed.launch((n_tiles, 2, 1), (256, 1, 1), 8196, s, &mut params)?; }
+            unsafe { k.hc_down_silu_inj_m8_packed.launch((n_tiles, 2, 1), (256, 1, 1), 9232, s, &mut params)?; }
         }
         {
             let mut dn = sc.hc_down.ptr; let mut wp = hc.up_packed.ptr;
@@ -2075,27 +2173,31 @@ impl RankState {
                 &mut xn as *mut _ as *mut c_void, &mut bo as *mut _ as *mut c_void,
                 &mut mm as *mut _ as *mut c_void,
             ];
-            unsafe { k.hc_up_mix_m8_packed.launch((128, 1, 1), (256, 1, 1), 8192, s, &mut params)?; }
+            unsafe { k.hc_up_mix_m8_packed.launch((128, 1, 1), (256, 1, 1), 9472, s, &mut params)?; }
         }
         Ok(())
     }
 
-    pub fn commit_spec_state(&self, last_valid_idx: usize) -> Result<(), String> {
+    pub fn commit_spec_state(&self, dst_slot: usize, last_valid_idx: usize) -> Result<(), String> {
         let sc = &self.scratch;
         let mut sd = sc.gdn_ssm_dst_ptrs.ptr;
         let mut ss = sc.gdn_ssm_src_ptrs.ptr;
         let mut cd = sc.gdn_conv_dst_ptrs.ptr;
         let mut cs = sc.gdn_conv_src_ptrs.ptr;
+        let mut rkd = sc.qsa_rawk_dst_ptrs.ptr;
+        let mut rks = sc.qsa_rawk_src_ptrs.ptr;
         let mut pd = sc.ple_conv_state.ptr;
         let mut ps = sc.ple_conv_snap.ptr;
+        let mut dsl = dst_slot as i32;
         let mut lvi = last_valid_idx as i32;
         let mut params = [
             &mut sd as *mut _ as *mut c_void, &mut ss as *mut _ as *mut c_void,
             &mut cd as *mut _ as *mut c_void, &mut cs as *mut _ as *mut c_void,
+            &mut rkd as *mut _ as *mut c_void, &mut rks as *mut _ as *mut c_void,
             &mut pd as *mut _ as *mut c_void, &mut ps as *mut _ as *mut c_void,
-            &mut lvi as *mut _ as *mut c_void,
+            &mut dsl as *mut _ as *mut c_void, &mut lvi as *mut _ as *mut c_void,
         ];
-        unsafe { self.kernels.commit_spec_gdn_ple_kernel.launch((518, 1, 1), (256, 1, 1), 0, &self.stream, &mut params) }
+        unsafe { self.kernels.commit_spec_gdn_ple_kernel.launch((528, 1, 1), (256, 1, 1), 0, &self.stream, &mut params) }
     }
 
     pub fn commit_spec_state_batch2(&self, slot0: usize, idx0: usize, slot1: usize, idx1: usize, t_per_seq: usize) -> Result<(), String> {
@@ -2104,6 +2206,8 @@ impl RankState {
         let mut ss = sc.gdn_ssm_src_ptrs.ptr;
         let mut cd = sc.gdn_conv_dst_ptrs.ptr;
         let mut cs = sc.gdn_conv_src_ptrs.ptr;
+        let mut rkd = sc.qsa_rawk_dst_ptrs.ptr;
+        let mut rks = sc.qsa_rawk_src_ptrs.ptr;
         let mut pd = sc.ple_conv_state.ptr;
         let mut ps = sc.ple_conv_snap.ptr;
         let mut s0 = slot0 as i32;
@@ -2114,12 +2218,13 @@ impl RankState {
         let mut params = [
             &mut sd as *mut _ as *mut c_void, &mut ss as *mut _ as *mut c_void,
             &mut cd as *mut _ as *mut c_void, &mut cs as *mut _ as *mut c_void,
+            &mut rkd as *mut _ as *mut c_void, &mut rks as *mut _ as *mut c_void,
             &mut pd as *mut _ as *mut c_void, &mut ps as *mut _ as *mut c_void,
             &mut s0 as *mut _ as *mut c_void, &mut i0 as *mut _ as *mut c_void,
             &mut s1 as *mut _ as *mut c_void, &mut i1 as *mut _ as *mut c_void,
             &mut tp as *mut _ as *mut c_void,
         ];
-        unsafe { self.kernels.commit_spec_gdn_ple_batch2_kernel.launch((518, 2, 1), (256, 1, 1), 0, &self.stream, &mut params) }
+        unsafe { self.kernels.commit_spec_gdn_ple_batch2_kernel.launch((528, 2, 1), (256, 1, 1), 0, &self.stream, &mut params) }
     }
 }
 
@@ -2229,6 +2334,7 @@ impl Tp2Engine {
                     LayerAttn::Qsa(qw) => {
                         pack_k2048(k, s, qw.qkv_w.ptr, qw.qkv_packed.ptr, 4608)?;
                         pack_k2048(k, s, qw.o_proj_w.ptr, qw.o_proj_packed.ptr, H_DIM as i32)?;
+                        pack_k2048(k, s, qw.idx_qk_w.ptr, qw.idx_qk_packed.ptr, 640)?;
                     }
                 }
             }
@@ -2263,7 +2369,7 @@ impl Tp2Engine {
             peer_flag_ptr: sr1.peer_flag.ptr,
             peer_arg_val_ptr: sr1.peer_arg_val.ptr,
             peer_arg_id_ptr: sr1.peer_arg_id.ptr,
-            scratch: sr0, seq_counter: 0, hc_bar_counter: 0, dflash: None,
+            scratch: sr0, seq_counter: 0, dflash: None,
             state_pool: None, lm_logits_host: lh0,
             lm_gmax_host: gm0, lm_se_host: se0, lm_cnt_host: cn0,
             lm_cids_host: ci0, lm_cvals_host: cv0, out_tok_host: ot0,
@@ -2276,7 +2382,7 @@ impl Tp2Engine {
             peer_flag_ptr: r0_flag,
             peer_arg_val_ptr: r0_av,
             peer_arg_id_ptr: r0_ai,
-            scratch: sr1, seq_counter: 0, hc_bar_counter: 0, dflash: None,
+            scratch: sr1, seq_counter: 0, dflash: None,
             state_pool: None, lm_logits_host: lh1,
             lm_gmax_host: gm1, lm_se_host: se1, lm_cnt_host: cn1,
             lm_cids_host: ci1, lm_cvals_host: cv1, out_tok_host: ot1,
@@ -2292,21 +2398,17 @@ impl Tp2Engine {
         self.r0.ctx.bind()?;
         self.r0.scratch.reset_states(&self.r0.stream)?;
         self.r0.scratch.peer_flag.zero_async(&self.r0.stream)?;
-        self.r0.scratch.hc_bar_cnt.zero_async(&self.r0.stream)?;
         self.r0.scratch.hc_down_cnt.zero_async(&self.r0.stream)?;
         self.r0.scratch.moe_w2_gdone.zero_async(&self.r0.stream)?;
         self.r0.seq_counter = 0;
-        self.r0.hc_bar_counter = 0;
         self.r0.stream.sync()?;
 
         self.r1.ctx.bind()?;
         self.r1.scratch.reset_states(&self.r1.stream)?;
         self.r1.scratch.peer_flag.zero_async(&self.r1.stream)?;
-        self.r1.scratch.hc_bar_cnt.zero_async(&self.r1.stream)?;
         self.r1.scratch.hc_down_cnt.zero_async(&self.r1.stream)?;
         self.r1.scratch.moe_w2_gdone.zero_async(&self.r1.stream)?;
         self.r1.seq_counter = 0;
-        self.r1.hc_bar_counter = 0;
         self.r1.stream.sync()?;
         if let Some(pc) = self.prefix_cache.as_mut() { pc.clear(); }
         Ok(())
@@ -2559,8 +2661,8 @@ impl Tp2Engine {
 
         // Reset peer flags to 0 before replay!
         let replay_once = |r0: &RankState, r1: &RankState, g0: &CudaGraphExec, g1: &CudaGraphExec| -> Result<(), String> {
-            r0.ctx.bind()?; r0.scratch.peer_flag.zero_async(&r0.stream)?; r0.scratch.hc_bar_cnt.zero_async(&r0.stream)?;
-            r1.ctx.bind()?; r1.scratch.peer_flag.zero_async(&r1.stream)?; r1.scratch.hc_bar_cnt.zero_async(&r1.stream)?;
+            r0.ctx.bind()?; r0.scratch.peer_flag.zero_async(&r0.stream)?;
+            r1.ctx.bind()?; r1.scratch.peer_flag.zero_async(&r1.stream)?;
             r0.ctx.bind()?; r0.stream.sync()?;
             r1.ctx.bind()?; r1.stream.sync()?;
             let bar = Arc::new(Barrier::new(2));
@@ -2635,13 +2737,10 @@ impl Tp2Engine {
                 r.scratch.ngram_ctx.copy_from_host_async(&prev_ctx, &r.stream)?;
                 r.scratch.qsa_block_table.copy_from_host_async(&bt, &r.stream)?;
                 r.scratch.peer_flag.zero_async(&r.stream)?;
-                r.scratch.hc_bar_cnt.zero_async(&r.stream)?;
                 r.stream.sync()?;
             }
             self.r0.seq_counter = 0;
             self.r1.seq_counter = 0;
-            self.r0.hc_bar_counter = 0;
-            self.r1.hc_bar_counter = 0;
 
             self.r0.ctx.bind()?;
             let ev_total_s = CudaEvent::new(true)?;
@@ -2711,69 +2810,59 @@ pub struct SpecStats {
 
 impl Tp2Engine {
     pub fn load_dflash(&mut self, dflash_dir: &str) -> Result<(), String> {
-        let r0 = &mut self.r0;
-        let r1 = &mut self.r1;
+        let pack_and_prune = |r: &RankState, rank: usize| -> Result<(crate::dflash::DFlashWeights, crate::dflash::DFlashScratch), String> {
+            r.ctx.bind()?;
+            let mut w = crate::dflash::load_dflash_weights(dflash_dir, rank, &r.ctx)?;
+            for lw in &w.layers {
+                for (src, dst, n) in [
+                    (lw.qkv_w.as_ref().unwrap().ptr, lw.qkv_packed.ptr, 1280i32),
+                    (lw.gate_up_w.as_ref().unwrap().ptr, lw.gate_up_packed.ptr, (2 * crate::dflash::DF_I_LOCAL) as i32),
+                ] {
+                    let mut ss = src; let mut dd = dst; let mut nn = n;
+                    let mut pp = [&mut ss as *mut _ as *mut c_void, &mut dd as *mut _ as *mut c_void, &mut nn as *mut _ as *mut c_void];
+                    let gx = (((n as usize) * 128 + 255) / 256) as u32;
+                    unsafe { r.kernels.pack_fp16_k2048_hmma_m8.launch((gx, 1, 1), (256, 1, 1), 0, &r.stream, &mut pp)?; }
+                }
+                for (src, dst, n, k) in [
+                    (lw.attn_conv_proj_w.as_ref().unwrap().ptr, lw.attn_conv_proj_packed.ptr, 512i32, H_DIM as i32),
+                    (lw.mlp_conv_proj_w.as_ref().unwrap().ptr, lw.mlp_conv_proj_packed.ptr, 512i32, H_DIM as i32),
+                    (lw.o_w.as_ref().unwrap().ptr, lw.o_packed.ptr, H_DIM as i32, 1024i32),
+                    (lw.down_w.as_ref().unwrap().ptr, lw.down_packed.ptr, H_DIM as i32, crate::dflash::DF_I_LOCAL as i32),
+                ] {
+                    let mut ss = src; let mut dd = dst; let mut nn = n; let mut kk = k;
+                    let mut pp = [&mut ss as *mut _ as *mut c_void, &mut dd as *mut _ as *mut c_void, &mut nn as *mut _ as *mut c_void, &mut kk as *mut _ as *mut c_void];
+                    let gx = (((n as usize) * ((k as usize) >> 4) + 255) / 256) as u32;
+                    unsafe { r.kernels.pack_fp16_hmma_m8.launch((gx, 1, 1), (256, 1, 1), 0, &r.stream, &mut pp)?; }
+                }
+            }
+            {
+                let mut ss = w.sel_hidden_proj_w.as_ref().unwrap().ptr;
+                let mut dd = w.sel_hidden_proj_packed.ptr;
+                let mut nn = crate::dflash::DF_SEL_RANK as i32;
+                let mut pp = [&mut ss as *mut _ as *mut c_void, &mut dd as *mut _ as *mut c_void, &mut nn as *mut _ as *mut c_void];
+                let gx = (((nn as usize) * 128 + 255) / 256) as u32;
+                unsafe { r.kernels.pack_fp16_k2048_hmma_m8.launch((gx, 1, 1), (256, 1, 1), 0, &r.stream, &mut pp)?; }
+            }
+            r.stream.sync()?;
+            // Free all 31 unpacked weight buffers now that HMMA-packed copies are committed!
+            for lw in &mut w.layers {
+                lw.attn_conv_proj_w = None;
+                lw.qkv_w = None;
+                lw.o_w = None;
+                lw.mlp_conv_proj_w = None;
+                lw.gate_up_w = None;
+                lw.down_w = None;
+            }
+            w.sel_hidden_proj_w = None;
+            let sr = crate::dflash::DFlashScratch::alloc(&r.ctx, &r.stream)?;
+            r.stream.sync()?;
+            Ok((w, sr))
+        };
+        let r0 = &self.r0;
+        let r1 = &self.r1;
         let (res0, res1) = std::thread::scope(|sc| {
-            let h0 = sc.spawn(|| -> Result<_, String> {
-                r0.ctx.bind()?;
-                let w = crate::dflash::load_dflash_weights(dflash_dir, 0, &r0.ctx)?;
-                for lw in &w.layers {
-                    for (src, dst, n) in [
-                        (lw.qkv_w.ptr, lw.qkv_packed.ptr, 1280i32),
-                        (lw.gate_up_w.ptr, lw.gate_up_packed.ptr, (2 * crate::dflash::DF_I_LOCAL) as i32),
-                    ] {
-                        let mut ss = src; let mut dd = dst; let mut nn = n;
-                        let mut pp = [&mut ss as *mut _ as *mut c_void, &mut dd as *mut _ as *mut c_void, &mut nn as *mut _ as *mut c_void];
-                        let gx = (((n as usize) * 128 + 255) / 256) as u32;
-                        unsafe { r0.kernels.pack_fp16_k2048_hmma_m8.launch((gx, 1, 1), (256, 1, 1), 0, &r0.stream, &mut pp)?; }
-                    }
-                    for (src, dst, n, k) in [
-                        (lw.attn_conv_proj_w.ptr, lw.attn_conv_proj_packed.ptr, 512i32, H_DIM as i32),
-                        (lw.mlp_conv_proj_w.ptr, lw.mlp_conv_proj_packed.ptr, 512i32, H_DIM as i32),
-                        (lw.o_w.ptr, lw.o_packed.ptr, H_DIM as i32, 1024i32),
-                        (lw.down_w.ptr, lw.down_packed.ptr, H_DIM as i32, crate::dflash::DF_I_LOCAL as i32),
-                    ] {
-                        let mut ss = src; let mut dd = dst; let mut nn = n; let mut kk = k;
-                        let mut pp = [&mut ss as *mut _ as *mut c_void, &mut dd as *mut _ as *mut c_void, &mut nn as *mut _ as *mut c_void, &mut kk as *mut _ as *mut c_void];
-                        let gx = (((n as usize) * ((k as usize) >> 4) + 255) / 256) as u32;
-                        unsafe { r0.kernels.pack_fp16_hmma_m8.launch((gx, 1, 1), (256, 1, 1), 0, &r0.stream, &mut pp)?; }
-                    }
-                }
-                r0.stream.sync()?;
-                let sr = crate::dflash::DFlashScratch::alloc(&r0.ctx, &r0.stream)?;
-                r0.stream.sync()?;
-                Ok((w, sr))
-            });
-            let h1 = sc.spawn(|| -> Result<_, String> {
-                r1.ctx.bind()?;
-                let w = crate::dflash::load_dflash_weights(dflash_dir, 1, &r1.ctx)?;
-                for lw in &w.layers {
-                    for (src, dst, n) in [
-                        (lw.qkv_w.ptr, lw.qkv_packed.ptr, 1280i32),
-                        (lw.gate_up_w.ptr, lw.gate_up_packed.ptr, (2 * crate::dflash::DF_I_LOCAL) as i32),
-                    ] {
-                        let mut ss = src; let mut dd = dst; let mut nn = n;
-                        let mut pp = [&mut ss as *mut _ as *mut c_void, &mut dd as *mut _ as *mut c_void, &mut nn as *mut _ as *mut c_void];
-                        let gx = (((n as usize) * 128 + 255) / 256) as u32;
-                        unsafe { r1.kernels.pack_fp16_k2048_hmma_m8.launch((gx, 1, 1), (256, 1, 1), 0, &r1.stream, &mut pp)?; }
-                    }
-                    for (src, dst, n, k) in [
-                        (lw.attn_conv_proj_w.ptr, lw.attn_conv_proj_packed.ptr, 512i32, H_DIM as i32),
-                        (lw.mlp_conv_proj_w.ptr, lw.mlp_conv_proj_packed.ptr, 512i32, H_DIM as i32),
-                        (lw.o_w.ptr, lw.o_packed.ptr, H_DIM as i32, 1024i32),
-                        (lw.down_w.ptr, lw.down_packed.ptr, H_DIM as i32, crate::dflash::DF_I_LOCAL as i32),
-                    ] {
-                        let mut ss = src; let mut dd = dst; let mut nn = n; let mut kk = k;
-                        let mut pp = [&mut ss as *mut _ as *mut c_void, &mut dd as *mut _ as *mut c_void, &mut nn as *mut _ as *mut c_void, &mut kk as *mut _ as *mut c_void];
-                        let gx = (((n as usize) * ((k as usize) >> 4) + 255) / 256) as u32;
-                        unsafe { r1.kernels.pack_fp16_hmma_m8.launch((gx, 1, 1), (256, 1, 1), 0, &r1.stream, &mut pp)?; }
-                    }
-                }
-                r1.stream.sync()?;
-                let sr = crate::dflash::DFlashScratch::alloc(&r1.ctx, &r1.stream)?;
-                r1.stream.sync()?;
-                Ok((w, sr))
-            });
+            let h0 = sc.spawn(|| pack_and_prune(r0, 0));
+            let h1 = sc.spawn(|| pack_and_prune(r1, 1));
             (h0.join().unwrap(), h1.join().unwrap())
         });
         let (w0, sr0) = res0?;
@@ -2932,36 +3021,18 @@ impl Tp2Engine {
     pub fn reset_peer_flags(&mut self) -> Result<(), String> {
         self.r0.ctx.bind()?;
         self.r0.scratch.peer_flag.zero_async(&self.r0.stream)?;
-        self.r0.scratch.hc_bar_cnt.zero_async(&self.r0.stream)?;
         self.r0.scratch.hc_down_cnt.zero_async(&self.r0.stream)?;
         self.r0.scratch.moe_w2_gdone.zero_async(&self.r0.stream)?;
         self.r0.seq_counter = 0;
-        self.r0.hc_bar_counter = 0;
-        self.r0.stream.sync()?;
         self.r1.ctx.bind()?;
         self.r1.scratch.peer_flag.zero_async(&self.r1.stream)?;
-        self.r1.scratch.hc_bar_cnt.zero_async(&self.r1.stream)?;
         self.r1.scratch.hc_down_cnt.zero_async(&self.r1.stream)?;
         self.r1.scratch.moe_w2_gdone.zero_async(&self.r1.stream)?;
         self.r1.seq_counter = 0;
-        self.r1.hc_bar_counter = 0;
+        self.r0.ctx.bind()?;
+        self.r0.stream.sync()?;
+        self.r1.ctx.bind()?;
         self.r1.stream.sync()?;
-        Ok(())
-    }
-
-    fn commit_spec_both(&mut self, last_valid_idx: usize) -> Result<(), String> {
-        let r0 = &self.r0;
-        let r1 = &self.r1;
-        let (a, b) = std::thread::scope(|sc| {
-            let h0 = sc.spawn(|| -> Result<(), String> {
-                r0.ctx.bind()?; r0.commit_spec_state(last_valid_idx)?; r0.stream.sync()
-            });
-            let h1 = sc.spawn(|| -> Result<(), String> {
-                r1.ctx.bind()?; r1.commit_spec_state(last_valid_idx)?; r1.stream.sync()
-            });
-            (h0.join().unwrap(), h1.join().unwrap())
-        });
-        a?; b?;
         Ok(())
     }
 
@@ -3141,7 +3212,7 @@ impl Tp2Engine {
                                 bd_ref.wait();
                             }
                             1 => {
-                                r1.scratch.peer_flag.zero_async(&r1.stream)?; r1.scratch.hc_bar_cnt.zero_async(&r1.stream)?;
+                                r1.scratch.peer_flag.zero_async(&r1.stream)?;
                                 Self::upload_step_inputs(r1, &action.3[..action.4], action.2, action.5)?;
                                 r1.stream.sync()?;
                                 bp_ref.wait();
@@ -3151,8 +3222,8 @@ impl Tp2Engine {
                             }
                             _ => {
                                 let cpos: [i32; 8] = [action.2, action.2 + 1, action.2 + 2, action.2 + 3, action.2 + 4, action.2 + 5, action.2 + 6, action.2 + 7];
-                                r1.scratch.peer_flag.zero_async(&r1.stream)?; r1.scratch.hc_bar_cnt.zero_async(&r1.stream)?;
-                                r1.commit_spec_state(action.6)?;
+                                r1.scratch.peer_flag.zero_async(&r1.stream)?;
+                                r1.commit_spec_state(0, action.6)?;
                                 df1.scratch.ctx_pos.copy_from_host_async(&cpos[..action.7], &r1.stream)?;
                                 crate::dflash::enqueue_push_context(&r1.kernels, &r1.stream, df1, action.7 as i32)?;
                                 r1.stream.sync()?;
@@ -3191,7 +3262,7 @@ impl Tp2Engine {
                         vtoks[1..1 + k_steps].copy_from_slice(&drafts_buf[..k_steps]);
                         *cmd_ref.lock().unwrap() = SpecCmd::Verify { toks: vtoks, len: k_steps + 1, pos, prev_ctx };
                         bs_ref.wait();
-                        r0.scratch.peer_flag.zero_async(&r0.stream)?; r0.scratch.hc_bar_cnt.zero_async(&r0.stream)?;
+                        r0.scratch.peer_flag.zero_async(&r0.stream)?;
                         Self::upload_step_inputs(r0, &vtoks[..k_steps + 1], pos, prev_ctx)?;
                         r0.stream.sync()?;
                         bp_ref.wait();
@@ -3222,8 +3293,8 @@ impl Tp2Engine {
                         *cmd_ref.lock().unwrap() = SpecCmd::CommitPush { matched, pos, n_acc };
                         bs_ref.wait();
                         let cpos: [i32; 8] = [pos, pos + 1, pos + 2, pos + 3, pos + 4, pos + 5, pos + 6, pos + 7];
-                        r0.scratch.peer_flag.zero_async(&r0.stream)?; r0.scratch.hc_bar_cnt.zero_async(&r0.stream)?;
-                        r0.commit_spec_state(matched)?;
+                        r0.scratch.peer_flag.zero_async(&r0.stream)?;
+                        r0.commit_spec_state(0, matched)?;
                         df0.scratch.ctx_pos.copy_from_host_async(&cpos[..n_acc], &r0.stream)?;
                         crate::dflash::enqueue_push_context(&r0.kernels, &r0.stream, df0, n_acc as i32)?;
                         r0.stream.sync()?;
@@ -3284,14 +3355,14 @@ impl Tp2Engine {
                 let r1 = &self.r1;
                 let (a, b) = std::thread::scope(|sc| {
                     let h0 = sc.spawn(|| -> Result<(), String> {
-                        r0.ctx.bind()?; r0.commit_spec_state(matched)?;
+                        r0.ctx.bind()?; r0.commit_spec_state(0, matched)?;
                         let df = r0.dflash.as_ref().unwrap();
                         df.scratch.ctx_pos.copy_from_host_async(cp_sl, &r0.stream)?;
                         crate::dflash::enqueue_push_context(&r0.kernels, &r0.stream, df, nc)?;
                         r0.stream.sync()
                     });
                     let h1 = sc.spawn(|| -> Result<(), String> {
-                        r1.ctx.bind()?; r1.commit_spec_state(matched)?;
+                        r1.ctx.bind()?; r1.commit_spec_state(0, matched)?;
                         let df = r1.dflash.as_ref().unwrap();
                         df.scratch.ctx_pos.copy_from_host_async(cp_sl, &r1.stream)?;
                         crate::dflash::enqueue_push_context(&r1.kernels, &r1.stream, df, nc)?;
@@ -3390,56 +3461,38 @@ impl Tp2Engine {
         Ok(())
     }
 
-    fn save_dflash_kv(&mut self, pool_idx: usize) -> Result<(), String> {
-        if let (Some(pool), Some(df)) = (&self.r0.state_pool, &self.r0.dflash) {
-            self.r0.ctx.bind()?;
-            pool.save_dflash_kv(pool_idx, df.scratch.kv_cache_5l.ptr, &self.r0.stream)?;
-            self.r0.stream.sync()?;
-        }
-        if let (Some(pool), Some(df)) = (&self.r1.state_pool, &self.r1.dflash) {
-            self.r1.ctx.bind()?;
-            pool.save_dflash_kv(pool_idx, df.scratch.kv_cache_5l.ptr, &self.r1.stream)?;
-            self.r1.stream.sync()?;
-        }
-        Ok(())
-    }
-
-    fn restore_dflash_kv(&mut self, pool_idx: usize) -> Result<(), String> {
-        if let (Some(pool), Some(df)) = (&self.r0.state_pool, &self.r0.dflash) {
-            self.r0.ctx.bind()?;
-            pool.restore_dflash_kv(pool_idx, df.scratch.kv_cache_5l.ptr, &self.r0.stream)?;
-            self.r0.stream.sync()?;
-        }
-        if let (Some(pool), Some(df)) = (&self.r1.state_pool, &self.r1.dflash) {
-            self.r1.ctx.bind()?;
-            pool.restore_dflash_kv(pool_idx, df.scratch.kv_cache_5l.ptr, &self.r1.stream)?;
-            self.r1.stream.sync()?;
-        }
-        Ok(())
-    }
-
     fn save_slot_state(&mut self, slot: usize, pool_idx: usize) -> Result<(), String> {
         self.r0.ctx.bind()?;
-        if let Some(pool) = &self.r0.state_pool { pool.save_slot_to_pool(&self.r0.scratch, slot, pool_idx, &self.r0.stream)?; }
+        if let Some(pool) = &self.r0.state_pool {
+            pool.save_slot_to_pool(&self.r0.kernels, &self.r0.scratch, slot, pool_idx, &self.r0.stream)?;
+        }
         self.r1.ctx.bind()?;
-        if let Some(pool) = &self.r1.state_pool { pool.save_slot_to_pool(&self.r1.scratch, slot, pool_idx, &self.r1.stream)?; }
+        if let Some(pool) = &self.r1.state_pool {
+            pool.save_slot_to_pool(&self.r1.kernels, &self.r1.scratch, slot, pool_idx, &self.r1.stream)?;
+        }
         Ok(())
     }
 
     fn restore_slot_state(&mut self, pool_idx: usize, slot: usize) -> Result<(), String> {
         self.r0.ctx.bind()?;
-        if let Some(pool) = &self.r0.state_pool { pool.restore_pool_to_slot(&self.r0.scratch, pool_idx, slot, &self.r0.stream)?; }
+        if let Some(pool) = &self.r0.state_pool {
+            pool.restore_pool_to_slot(&self.r0.kernels, &self.r0.scratch, pool_idx, slot, &self.r0.stream)?;
+        }
         self.r1.ctx.bind()?;
-        if let Some(pool) = &self.r1.state_pool { pool.restore_pool_to_slot(&self.r1.scratch, pool_idx, slot, &self.r1.stream)?; }
+        if let Some(pool) = &self.r1.state_pool {
+            pool.restore_pool_to_slot(&self.r1.kernels, &self.r1.scratch, pool_idx, slot, &self.r1.stream)?;
+        }
         Ok(())
     }
 
     fn copy_partial_kv(&mut self, src_blk: i32, dst_blk: i32, tail_len: usize) -> Result<(), String> {
         self.r0.ctx.bind()?;
         crate::prefix_cache::RankStatePool::copy_partial_kv_block(&self.r0.scratch, src_blk, dst_blk, tail_len, &self.r0.stream)?;
-        self.r0.stream.sync()?;
         self.r1.ctx.bind()?;
         crate::prefix_cache::RankStatePool::copy_partial_kv_block(&self.r1.scratch, src_blk, dst_blk, tail_len, &self.r1.stream)?;
+        self.r0.ctx.bind()?;
+        self.r0.stream.sync()?;
+        self.r1.ctx.bind()?;
         self.r1.stream.sync()?;
         Ok(())
     }
@@ -3488,22 +3541,47 @@ impl Tp2Engine {
         slot: usize,
         tokens: &[i32],
         start_pos: i32,
-        mut prev_ctx: [i32; 2],
+        prev_ctx: [i32; 2],
         bt: &[i32; 32],
         compute_last_argmax: bool,
         compute_last_logits_f16: bool,
         capture_aux: bool,
     ) -> Result<(i32, [i32; 2]), String> {
-        assert!(!tokens.is_empty());
+        self.prefill_tokens_slot_cancel(slot, tokens, start_pos, prev_ctx, bt, compute_last_argmax, compute_last_logits_f16, capture_aux, || false)
+    }
+
+    pub fn prefill_tokens_slot_cancel<F: Fn() -> bool>(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        start_pos: i32,
+        mut prev_ctx: [i32; 2],
+        bt: &[i32; 32],
+        compute_last_argmax: bool,
+        compute_last_logits_f16: bool,
+        capture_aux: bool,
+        is_cancelled: F,
+    ) -> Result<(i32, [i32; 2]), String> {
+        if tokens.is_empty() {
+            return Err("prefill_tokens_slot_cancel: empty token slice".into());
+        }
         let ple_ptr = self.ple_uva.as_ref().unwrap().dev_ptr;
+        let seg_end_pos = (start_pos as usize) + tokens.len();
+        let aux_keep_from = seg_end_pos.saturating_sub(crate::dflash::DF_WINDOW);
+        let step_cap = if tokens.len() <= 16 { 8 } else { MAX_BATCH_TOKENS };
         let mut pos = start_pos;
         let mut i = 0usize;
         let mut last_tok = 0i32;
         while i < tokens.len() {
-            let end = (i + MAX_BATCH_TOKENS).min(tokens.len());
+            if is_cancelled() {
+                return Err("request cancelled during prefill".into());
+            }
+            let end = (i + step_cap).min(tokens.len());
             let chunk = &tokens[i..end];
             let m = chunk.len() as i32;
             let is_last = end == tokens.len();
+            let chunk_end_pos = (pos as usize) + chunk.len();
+            let chunk_aux = capture_aux && chunk_end_pos > aux_keep_from;
             let pos_vec: Vec<i32> = (0..m).map(|j| pos + j).collect();
             let slots: Vec<i64> = pos_vec.iter().map(|&p| {
                 let bidx = (p as usize) / QSA_BLOCK_SIZE;
@@ -3524,6 +3602,12 @@ impl Tp2Engine {
             let max_kv_pos = pos + m - 1;
             let do_arg = is_last && compute_last_argmax;
             let do_log = is_last && compute_last_logits_f16;
+            let use_m8_fast = m <= 8 && !(do_arg && do_log);
+
+            // Prevent 32-bit monotonic seq_counter wraparound in long-term uptime!
+            self.r0.seq_counter = 0;
+            self.r1.seq_counter = 0;
+
             let r0 = &mut self.r0;
             let r1 = &mut self.r1;
             let bar = Arc::new(Barrier::new(2));
@@ -3558,21 +3642,27 @@ impl Tp2Engine {
                     }
                     r.scratch.qsa_num_groups.copy_from_host_async(ng_ref, &r.stream)?;
                     r.scratch.peer_flag.zero_async(&r.stream)?;
-                    r.scratch.hc_bar_cnt.zero_async(&r.stream)?;
                     r.stream.sync()
                 };
-                let use_m8_fast = m <= 8 && do_arg && !do_log && !capture_aux;
                 let h0 = sc.spawn(move || -> Result<(), String> {
                     upload_r(r0)?;
                     b0.wait();
                     if use_m8_fast {
-                        r0.enqueue_forward_m8_batch(ple_ptr, 1, m, false, false, false, true, max_kv_pos >= 4096, false)?;
+                        r0.enqueue_forward_m8_batch(ple_ptr, 1, m, false, false, chunk_aux, true, max_kv_pos >= 4096, do_log)?;
+                        if chunk_aux {
+                            if let Some(df) = &r0.dflash {
+                                crate::dflash::enqueue_push_context_from_ptr_kv(
+                                    &r0.kernels, &r0.stream, df, df.scratch.kv_ptr_for_slot(slot),
+                                    df.scratch.aux_tap_buf.ptr, 0, pos, m,
+                                )?;
+                            }
+                        }
                     } else {
-                        r0.enqueue_forward_prefill_slot_ev(ple_ptr, slot, m, max_kv_pos, do_arg, do_log, capture_aux, None)?;
-                    }
-                    if capture_aux {
-                        if let Some(df) = &r0.dflash {
-                            crate::dflash::enqueue_push_context_prefill_kv(&r0.kernels, &r0.stream, df, df.scratch.kv_ptr_for_slot(slot), pos, m)?;
+                        r0.enqueue_forward_prefill_slot_ev(ple_ptr, slot, m, max_kv_pos, do_arg, do_log, chunk_aux, None)?;
+                        if chunk_aux {
+                            if let Some(df) = &r0.dflash {
+                                crate::dflash::enqueue_push_context_prefill_kv(&r0.kernels, &r0.stream, df, df.scratch.kv_ptr_for_slot(slot), pos, m)?;
+                            }
                         }
                     }
                     r0.stream.sync()
@@ -3581,13 +3671,21 @@ impl Tp2Engine {
                     upload_r(r1)?;
                     bar.wait();
                     if use_m8_fast {
-                        r1.enqueue_forward_m8_batch(ple_ptr, 1, m, false, false, false, true, max_kv_pos >= 4096, false)?;
+                        r1.enqueue_forward_m8_batch(ple_ptr, 1, m, false, false, chunk_aux, true, max_kv_pos >= 4096, do_log)?;
+                        if chunk_aux {
+                            if let Some(df) = &r1.dflash {
+                                crate::dflash::enqueue_push_context_from_ptr_kv(
+                                    &r1.kernels, &r1.stream, df, df.scratch.kv_ptr_for_slot(slot),
+                                    df.scratch.aux_tap_buf.ptr, 0, pos, m,
+                                )?;
+                            }
+                        }
                     } else {
-                        r1.enqueue_forward_prefill_slot_ev(ple_ptr, slot, m, max_kv_pos, do_arg, do_log, capture_aux, None)?;
-                    }
-                    if capture_aux {
-                        if let Some(df) = &r1.dflash {
-                            crate::dflash::enqueue_push_context_prefill_kv(&r1.kernels, &r1.stream, df, df.scratch.kv_ptr_for_slot(slot), pos, m)?;
+                        r1.enqueue_forward_prefill_slot_ev(ple_ptr, slot, m, max_kv_pos, do_arg, do_log, chunk_aux, None)?;
+                        if chunk_aux {
+                            if let Some(df) = &r1.dflash {
+                                crate::dflash::enqueue_push_context_prefill_kv(&r1.kernels, &r1.stream, df, df.scratch.kv_ptr_for_slot(slot), pos, m)?;
+                            }
                         }
                     }
                     r1.stream.sync()
@@ -3596,16 +3694,37 @@ impl Tp2Engine {
             });
             e0?; e1?;
             if do_arg {
-                let mut out = [0i32; 1];
+                let mut out = [0i32; 8];
+                let n_read = if use_m8_fast { m as usize } else { 1 };
                 self.r0.ctx.bind()?;
-                self.r0.scratch.out_tok_ids.copy_to_host(&mut out)?;
-                last_tok = out[0];
+                self.r0.scratch.out_tok_ids.copy_to_host(&mut out[..n_read])?;
+                last_tok = out[n_read - 1];
             }
             if do_log {
+                let row_off = if use_m8_fast { ((m as usize - 1) * VOCAB_LOCAL * 2) as u64 } else { 0 };
+                let d = catrt_cuda::driver()?;
                 self.r0.ctx.bind()?;
-                self.r0.scratch.lm_logits_f16.copy_to_host(&mut self.r0.lm_logits_host.as_mut_slice()[..VOCAB_LOCAL])?;
+                unsafe {
+                    catrt_cuda::check(
+                        (d.cuMemcpyDtoH_v2)(
+                            self.r0.lm_logits_host.host_ptr as *mut c_void,
+                            self.r0.scratch.lm_logits_f16.ptr + row_off,
+                            VOCAB_LOCAL * 2,
+                        ),
+                        "dtoh prefill logits0",
+                    )?;
+                }
                 self.r1.ctx.bind()?;
-                self.r1.scratch.lm_logits_f16.copy_to_host(&mut self.r1.lm_logits_host.as_mut_slice()[..VOCAB_LOCAL])?;
+                unsafe {
+                    catrt_cuda::check(
+                        (d.cuMemcpyDtoH_v2)(
+                            self.r1.lm_logits_host.host_ptr as *mut c_void,
+                            self.r1.scratch.lm_logits_f16.ptr + row_off,
+                            VOCAB_LOCAL * 2,
+                        ),
+                        "dtoh prefill logits1",
+                    )?;
+                }
             }
             let len = chunk.len();
             prev_ctx = if len >= 2 { [chunk[len - 2], chunk[len - 1]] } else { [prev_ctx[1], chunk[0]] };
@@ -3636,112 +3755,165 @@ impl Tp2Engine {
         compute_last_logits_f16: bool,
         capture_aux: bool,
     ) -> Result<(i32, [i32; 32], usize, [i32; 2], bool), String> {
-        assert!(!tokens.is_empty());
-        let mut bt = [-1i32; 32];
-        let mut start_pos = 0usize;
-        let mut prev_ctx = [EOS_TOKEN_ID, EOS_TOKEN_ID];
-        let mut cached_len = 0usize;
-        let mut dflash_ready = false;
+        self.prefill_with_cache_hint(slot, tokens, compute_last_argmax, compute_last_logits_f16, capture_aux, None, || false)
+    }
 
-        let lcp = self.prefix_cache.as_mut().map(|pc| pc.record_and_find_lcp(tokens)).unwrap_or(0);
-        let hit = self.prefix_cache.as_mut().and_then(|pc| pc.lookup_longest(tokens));
-        if let Some(entry) = hit {
-            let n_full = entry.full_blocks.len();
-            for (i, &b) in entry.full_blocks.iter().enumerate() {
-                bt[i] = b;
-                if let Some(pc) = self.prefix_cache.as_mut() { pc.inc_ref(b); }
-            }
-            if let Some((src_tb, tail_len)) = entry.tail_block {
-                let dst_tb = self.prefix_cache.as_mut().unwrap().alloc_block()?;
-                self.copy_partial_kv(src_tb, dst_tb, tail_len)?;
-                bt[n_full] = dst_tb;
-            }
-            self.restore_slot_state(entry.state_pool_idx, slot)?;
-            if capture_aux {
-                if entry.has_dflash_kv && self.r0.dflash.is_some() && self.r1.dflash.is_some() {
+    pub fn prefill_with_cache_hint<F: Fn() -> bool>(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        compute_last_argmax: bool,
+        compute_last_logits_f16: bool,
+        capture_aux: bool,
+        prefix_hint: Option<usize>,
+        is_cancelled: F,
+    ) -> Result<(i32, [i32; 32], usize, [i32; 2], bool), String> {
+        if tokens.is_empty() {
+            return Err("prefill_with_cache_hint: empty prompt".into());
+        }
+        let need_blocks = (tokens.len() + QSA_BLOCK_SIZE - 1) / QSA_BLOCK_SIZE;
+        if need_blocks > 32 {
+            return Err(format!("prompt length {} exceeds max 131072 tokens (32 blocks)", tokens.len()));
+        }
+
+        let mut bt = [-1i32; 32];
+        let run_res = (|| -> Result<(i32, usize, [i32; 2], bool), String> {
+            let mut start_pos = 0usize;
+            let mut prev_ctx = [EOS_TOKEN_ID, EOS_TOKEN_ID];
+            let mut cached_len = 0usize;
+            let mut dflash_ready = false;
+
+            let lcp = self.prefix_cache.as_mut().map(|pc| pc.record_and_find_lcp(tokens)).unwrap_or(0);
+            let hint_cp = prefix_hint.filter(|&h| h >= 64 && h < tokens.len()).unwrap_or(0);
+            let hit = self.prefix_cache.as_mut().and_then(|pc| pc.lookup_longest(tokens));
+            if let Some(entry) = hit {
+                // Restore hybrid state & DFlash2 KV FIRST before any alloc_block() could evict LRU entries!
+                self.restore_slot_state(entry.state_pool_idx, slot)?;
+                let want_df = capture_aux && slot < 2 && self.r0.dflash.is_some() && self.r1.dflash.is_some();
+                if want_df && entry.has_dflash_kv {
                     self.restore_dflash_kv_slot(slot, entry.state_pool_idx)?;
                     dflash_ready = true;
                 }
-            }
-            start_pos = entry.prefix_len;
-            prev_ctx = entry.ngram_ctx;
-            cached_len = entry.prefix_len;
-        } else {
-            self.reset_slot(slot)?;
-            if capture_aux && self.r0.dflash.is_some() && self.r1.dflash.is_some() {
-                if let Some(df) = &self.r0.dflash { self.r0.ctx.bind()?; df.scratch.reset_slot(slot, &self.r0.stream)?; self.r0.stream.sync()?; }
-                if let Some(df) = &self.r1.dflash { self.r1.ctx.bind()?; df.scratch.reset_slot(slot, &self.r1.stream)?; self.r1.stream.sync()?; }
-                dflash_ready = true;
-            }
-        }
+                self.r0.ctx.bind()?;
+                self.r0.stream.sync()?;
+                self.r1.ctx.bind()?;
+                self.r1.stream.sync()?;
 
-        // Allocate missing KV blocks up to tokens.len()
-        let need_blocks = (tokens.len() + QSA_BLOCK_SIZE - 1) / QSA_BLOCK_SIZE;
-        assert!(need_blocks <= 32);
-        for bi in 0..need_blocks {
-            if bt[bi] < 0 {
-                let b = if let Some(pc) = self.prefix_cache.as_mut() {
-                    pc.alloc_block()?
-                } else {
-                    bi as i32
-                };
-                bt[bi] = b;
+                let n_full = entry.full_blocks.len();
+                for (i, &b) in entry.full_blocks.iter().enumerate() {
+                    bt[i] = b;
+                    if let Some(pc) = self.prefix_cache.as_mut() { pc.inc_ref(b); }
+                }
+                if let Some((src_tb, tail_len)) = entry.tail_block {
+                    // Pin src_tb across alloc_block() so LRU self-eviction can NEVER return dst_tb == src_tb!
+                    if let Some(pc) = self.prefix_cache.as_mut() { pc.inc_ref(src_tb); }
+                    let alloc_res = self.prefix_cache.as_mut().unwrap().alloc_block();
+                    if let Some(pc) = self.prefix_cache.as_mut() { pc.dec_ref(src_tb); }
+                    let dst_tb = alloc_res?;
+                    bt[n_full] = dst_tb;
+                    self.copy_partial_kv(src_tb, dst_tb, tail_len)?;
+                }
+                start_pos = entry.prefix_len;
+                prev_ctx = entry.ngram_ctx;
+                cached_len = entry.prefix_len;
+            } else {
+                self.reset_slot(slot)?;
+                if capture_aux && slot < 2 && self.r0.dflash.is_some() && self.r1.dflash.is_some() {
+                    if let Some(df) = &self.r0.dflash { self.r0.ctx.bind()?; df.scratch.reset_slot(slot, &self.r0.stream)?; }
+                    if let Some(df) = &self.r1.dflash { self.r1.ctx.bind()?; df.scratch.reset_slot(slot, &self.r1.stream)?; }
+                    dflash_ready = true;
+                }
+                self.r0.ctx.bind()?;
+                self.r0.stream.sync()?;
+                self.r1.ctx.bind()?;
+                self.r1.stream.sync()?;
             }
-        }
 
-        let do_aux = capture_aux && dflash_ready;
-        // Prefill remaining tokens, stopping cleanly at 4096-block, LCP, and 1024 (for 1025..2047) checkpoints!
-        let mut cur = start_pos;
-        let mut last_tok = 0i32;
-        while cur < tokens.len() {
-            let next_boundary = ((cur / QSA_BLOCK_SIZE) + 1) * QSA_BLOCK_SIZE;
-            let mut seg_end = next_boundary.min(tokens.len());
-            if self.prefix_cache.is_some() {
-                if lcp >= 256 && lcp > cur && lcp < seg_end {
-                    seg_end = lcp;
-                } else if cur < 1024 && tokens.len() > 1024 && tokens.len() < 2048 && 1024 < seg_end {
-                    seg_end = 1024;
+            // Allocate missing KV blocks up to tokens.len()
+            for bi in 0..need_blocks {
+                if bt[bi] < 0 {
+                    let b = if let Some(pc) = self.prefix_cache.as_mut() {
+                        pc.alloc_block()?
+                    } else {
+                        bi as i32
+                    };
+                    bt[bi] = b;
                 }
             }
-            let is_final = seg_end == tokens.len();
-            let (tok, next_ctx) = self.prefill_tokens_slot_ex(
-                slot,
-                &tokens[cur..seg_end],
-                cur as i32,
-                prev_ctx,
-                &bt,
-                is_final && compute_last_argmax,
-                is_final && compute_last_logits_f16,
-                do_aux,
-            )?;
-            last_tok = tok;
-            prev_ctx = next_ctx;
-            cur = seg_end;
 
-            let should_cache = self.prefix_cache.is_some()
-                && ((cur % QSA_BLOCK_SIZE == 0 && cur < tokens.len())
-                    || (cur == 1024 && tokens.len() < 2048)
-                    || (lcp >= 256 && cur == lcp)
-                    || (is_final && tokens.len() >= 128));
-            if should_cache {
-                let n_full = cur / QSA_BLOCK_SIZE;
-                let tail_rem = cur % QSA_BLOCK_SIZE;
-                let full_blks = bt[..n_full].to_vec();
-                let tail_blk = if tail_rem > 0 { Some((bt[n_full], tail_rem)) } else { None };
-                let h = crate::prefix_cache::hash_tokens(&tokens[..cur]);
-                let pool_idx_opt = self
-                    .prefix_cache
-                    .as_mut()
-                    .and_then(|pc| pc.insert_or_touch(cur, h, full_blks, tail_blk, prev_ctx, do_aux));
-                if let Some(pool_idx) = pool_idx_opt {
-                    self.save_slot_state(slot, pool_idx)?;
-                    if do_aux {
-                        self.save_dflash_kv_slot(slot, pool_idx)?;
+            // Even if cached hit lacked dflash_kv, if remaining tokens >= DF_WINDOW, full ring will be populated!
+            if capture_aux && !dflash_ready && slot < 2 && self.r0.dflash.is_some() && self.r1.dflash.is_some()
+                && (tokens.len() - start_pos) >= crate::dflash::DF_WINDOW
+            {
+                dflash_ready = true;
+            }
+            let do_aux = capture_aux && dflash_ready;
+            let is_prefix_only = !compute_last_argmax && !compute_last_logits_f16;
+
+            let mut cur = start_pos;
+            let mut last_tok = 0i32;
+            while cur < tokens.len() {
+                let next_boundary = ((cur / QSA_BLOCK_SIZE) + 1) * QSA_BLOCK_SIZE;
+                let mut seg_end = next_boundary.min(tokens.len());
+                if self.prefix_cache.is_some() {
+                    if hint_cp >= 64 && hint_cp > cur && hint_cp < seg_end {
+                        seg_end = hint_cp;
+                    }
+                    if lcp >= 64 && lcp > cur && lcp < seg_end {
+                        seg_end = lcp;
+                    }
+                }
+                let is_final = seg_end == tokens.len();
+                let (tok, next_ctx) = self.prefill_tokens_slot_cancel(
+                    slot,
+                    &tokens[cur..seg_end],
+                    cur as i32,
+                    prev_ctx,
+                    &bt,
+                    is_final && compute_last_argmax,
+                    is_final && compute_last_logits_f16,
+                    do_aux,
+                    &is_cancelled,
+                )?;
+                last_tok = tok;
+                prev_ctx = next_ctx;
+                cur = seg_end;
+
+                let should_cache = self.prefix_cache.is_some()
+                    && ((cur % QSA_BLOCK_SIZE == 0 && cur < tokens.len())
+                        || (hint_cp >= 64 && cur == hint_cp)
+                        || (lcp >= 64 && cur == lcp)
+                        || (is_final && is_prefix_only && tokens.len() >= 64));
+                if should_cache {
+                    let n_full = cur / QSA_BLOCK_SIZE;
+                    let tail_rem = cur % QSA_BLOCK_SIZE;
+                    let full_blks = bt[..n_full].to_vec();
+                    let tail_blk = if tail_rem > 0 { Some((bt[n_full], tail_rem)) } else { None };
+                    let h = crate::prefix_cache::hash_tokens(&tokens[..cur]);
+                    let ins_opt = self
+                        .prefix_cache
+                        .as_mut()
+                        .and_then(|pc| pc.insert_or_touch(cur, h, full_blks, tail_blk, prev_ctx, do_aux));
+                    if let Some((pool_idx, state_already_valid)) = ins_opt {
+                        if !state_already_valid {
+                            self.save_slot_state(slot, pool_idx)?;
+                        }
+                        if do_aux {
+                            self.save_dflash_kv_slot(slot, pool_idx)?;
+                        }
                     }
                 }
             }
+            Ok((last_tok, cached_len, prev_ctx, dflash_ready))
+        })();
+
+        match run_res {
+            Ok((last_tok, cached_len, prev_ctx, dflash_ready)) => Ok((last_tok, bt, cached_len, prev_ctx, dflash_ready)),
+            Err(e) => {
+                self.release_blocks(&bt);
+                Err(e)
+            }
         }
-        Ok((last_tok, bt, cached_len, prev_ctx, dflash_ready))
     }
 
     /// CUDA-graphed continuous multi-sequence decode step (`items.len() == 1..=8`, 1 token/seq)!
@@ -3827,7 +3999,6 @@ impl Tp2Engine {
             let d = catrt_cuda::driver()?;
             r.ctx.bind()?;
             r.scratch.peer_flag.zero_async(&r.stream)?;
-            r.scratch.hc_bar_cnt.zero_async(&r.stream)?;
             r.scratch.tok_ids.copy_from_host_async(&tok_ids[..n], &r.stream)?;
             r.scratch.positions.copy_from_host_async(&positions[..n], &r.stream)?;
             r.scratch.slot_map.copy_from_host_async(&slot_map[..n], &r.stream)?;
@@ -3905,7 +4076,6 @@ impl Tp2Engine {
                     }
                 }
                 r0.scratch.peer_flag.zero_async(&r0.stream)?;
-                r0.scratch.hc_bar_cnt.zero_async(&r0.stream)?;
                 r0.stream.sync()
             });
             let h1 = sc.spawn(move || -> Result<(), String> {
@@ -3913,7 +4083,6 @@ impl Tp2Engine {
                 bar.wait();
                 r1.batch_graphs.get(&key).unwrap().launch(&r1.stream)?;
                 r1.scratch.peer_flag.zero_async(&r1.stream)?;
-                r1.scratch.hc_bar_cnt.zero_async(&r1.stream)?;
                 r1.stream.sync()
             });
             (h0.join().unwrap(), h1.join().unwrap())
@@ -4103,7 +4272,6 @@ impl Tp2Engine {
             let d = catrt_cuda::driver()?;
             r.ctx.bind()?;
             r.scratch.peer_flag.zero_async(&r.stream)?;
-            r.scratch.hc_bar_cnt.zero_async(&r.stream)?;
             r.scratch.tok_ids.copy_from_host_async(&tok_ids[..n], &r.stream)?;
             r.scratch.positions.copy_from_host_async(&positions[..n], &r.stream)?;
             r.scratch.slot_map.copy_from_host_async(&slot_map[..n], &r.stream)?;
@@ -4174,7 +4342,6 @@ impl Tp2Engine {
                 catrt_cuda::check((d.cuMemcpyDtoHAsync_v2)(r.lm_cnt_host.host_ptr as *mut c_void, r.scratch.lm_cand_counts.ptr, n * 4, r.stream.raw), "fbd cnt")?;
             }
             r.scratch.peer_flag.zero_async(&r.stream)?;
-            r.scratch.hc_bar_cnt.zero_async(&r.stream)?;
             r.stream.sync()?;
             let mut gm = [0.0f32; 8];
             let mut se = [0.0f32; 8];
@@ -4398,7 +4565,7 @@ impl Tp2Engine {
             let (e0, e1) = std::thread::scope(|sc| {
                 let h0 = sc.spawn(move || -> Result<(), String> {
                     r0.ctx.bind()?;
-                    r0.scratch.peer_flag.zero_async(&r0.stream)?; r0.scratch.hc_bar_cnt.zero_async(&r0.stream)?;
+                    r0.scratch.peer_flag.zero_async(&r0.stream)?;
                     Self::upload_step_inputs(r0, vr, pos, prev_ctx)?;
                     r0.stream.sync()?;
                     b0.wait();
@@ -4407,7 +4574,7 @@ impl Tp2Engine {
                 });
                 let h1 = sc.spawn(move || -> Result<(), String> {
                     r1.ctx.bind()?;
-                    r1.scratch.peer_flag.zero_async(&r1.stream)?; r1.scratch.hc_bar_cnt.zero_async(&r1.stream)?;
+                    r1.scratch.peer_flag.zero_async(&r1.stream)?;
                     Self::upload_step_inputs(r1, vr, pos, prev_ctx)?;
                     r1.stream.sync()?;
                     bar.wait();
@@ -4444,8 +4611,8 @@ impl Tp2Engine {
             let cpos: Vec<i32> = (0..n_acc as i32).map(|j| pos + j).collect();
             for r in [&self.r0, &self.r1] {
                 r.ctx.bind()?;
-                r.scratch.peer_flag.zero_async(&r.stream)?; r.scratch.hc_bar_cnt.zero_async(&r.stream)?;
-                r.commit_spec_state(matched)?;
+                r.scratch.peer_flag.zero_async(&r.stream)?;
+                r.commit_spec_state(0, matched)?;
                 let df = r.dflash.as_ref().unwrap();
                 df.scratch.ctx_pos.copy_from_host_async(&cpos, &r.stream)?;
                 crate::dflash::enqueue_push_context(&r.kernels, &r.stream, df, n_acc as i32)?;
@@ -4533,8 +4700,8 @@ impl Tp2Engine {
         });
         let (dg0, dg1) = (dg0?, dg1?);
         let run_g = |r0: &RankState, r1: &RankState, dg0: &CudaGraphExec, dg1: &CudaGraphExec| -> Result<(), String> {
-            r0.ctx.bind()?; r0.scratch.peer_flag.zero_async(&r0.stream)?; r0.scratch.hc_bar_cnt.zero_async(&r0.stream)?;
-            r1.ctx.bind()?; r1.scratch.peer_flag.zero_async(&r1.stream)?; r1.scratch.hc_bar_cnt.zero_async(&r1.stream)?;
+            r0.ctx.bind()?; r0.scratch.peer_flag.zero_async(&r0.stream)?;
+            r1.ctx.bind()?; r1.scratch.peer_flag.zero_async(&r1.stream)?;
             r0.ctx.bind()?; r0.stream.sync()?;
             r1.ctx.bind()?; r1.stream.sync()?;
             let bar = Arc::new(Barrier::new(2));
@@ -4622,7 +4789,7 @@ impl Tp2Engine {
             self.r0.ctx.bind()?;
             let e0 = CudaEvent::new(true)?; let e1 = CudaEvent::new(true)?; let e2 = CudaEvent::new(true)?;
             e0.record(&self.r0.stream)?;
-            self.r0.commit_spec_state(2)?;
+            self.r0.commit_spec_state(0, 2)?;
             e1.record(&self.r0.stream)?;
             let df = self.r0.dflash.as_ref().unwrap();
             crate::dflash::enqueue_push_context(&self.r0.kernels, &self.r0.stream, df, 3)?;

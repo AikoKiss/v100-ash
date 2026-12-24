@@ -1,7 +1,7 @@
 //! Pure-Rust Volta SM70 HMMA.884 NVFP4 QPN2 MoE Prefill Kernels!
-//! Phase 4B-Polish: BM=64 universal tiling, multi-accumulator RAW-free HMMA loops,
-//! true `.shared` 32-bit `LDS`/`STS`, ZERO LUT branchless register E2M1 dequant,
-//! and coalesced 128-bit `stg_u4` writeback to `w2_tmp` via smem `s_out`.
+//! Adaptive `BM = 16 / 32 / 64` tiling, 256-thread parallel prefix-sum tile planners,
+//! multi-accumulator RAW-free HMMA loops, true `.shared` `LDS`/`STS`,
+//! ZERO-LUT branchless register E2M1 dequant, and bank-conflict-free `272`-byte padded `s_out` epilogues.
 
 use crate::sm70_intrinsics::*;
 
@@ -11,58 +11,126 @@ unsafe fn deq_e2m1_16_sts(c0: u32, c1: u32, scale_h2: u32, dst_off: u32) {
     sts_u4(dst_off + 16, deq_e2m1x8_prescaled_f16x2(c1, scale_h2));
 }
 
-/// Partition each active expert's `[beg..end)` into BM=64 tiles for HMMA MoE prefill,
-/// and materialize contiguous `sorted_tok`, `sorted_w`, and inverse `tok_to_sorted`.
-/// Grid: (1, 1, 1), Block: (256, 1, 1), smem: 0 bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn moe_plan_tiles_prefill(
+#[inline(always)]
+unsafe fn plan_tiles_parallel<const BM: i32>(
     offsets: *const i32,
     perm: *const i32,
-    topk_w: *const f32,
     tile_exp: *mut i32,
     tile_start: *mut i32,
     tile_count: *mut i32,
     num_tiles: *mut i32,
     sorted_tok: *mut i32,
-    sorted_w: *mut f32,
-    tok_to_sorted: *mut i32,
     total_slots: i32,
 ) {
     let tid = tid_x() as usize;
-    let ts = total_slots as usize;
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    let ts = if total_slots > 0 { total_slots as usize } else { 0 };
+
     let mut i = tid;
     while i < ts {
         let enc = *perm.add(i) as usize;
         *sorted_tok.add(i) = (enc >> 3) as i32;
-        *sorted_w.add(i) = *topk_w.add(enc);
-        *tok_to_sorted.add(enc) = i as i32;
         i += 256;
     }
-    if tid == 0 {
-        let mut nt = 0i32;
-        let mut e = 0usize;
-        while e < 256 {
-            let beg = *offsets.add(e);
-            let end = *offsets.add(e + 1);
-            let mut cur = beg;
-            while cur < end {
-                let rem = end - cur;
-                let cnt = if rem > 64 { 64 } else { rem };
-                *tile_exp.add(nt as usize) = e as i32;
-                *tile_start.add(nt as usize) = cur;
-                *tile_count.add(nt as usize) = cnt;
-                nt += 1;
-                cur += cnt;
-            }
-            e += 1;
+
+    let beg = *offsets.add(tid);
+    let end = *offsets.add(tid + 1);
+    let span = if end > beg { (end - beg) as u32 } else { 0u32 };
+    let bm_u = BM as u32;
+    let my_tiles = ((span + bm_u - 1) / bm_u) as i32;
+
+    let mut incl = my_tiles;
+    macro_rules! shup {
+        ($v:ident, $d:expr) => {{
+            let t = shfl_up_i32($v, $d);
+            if lane >= $d { $v += t; }
+        }};
+    }
+    shup!(incl, 1); shup!(incl, 2); shup!(incl, 4); shup!(incl, 8); shup!(incl, 16);
+
+    let s_w = dyn_smem_ptr() as *mut i32; // [16] i32 = 64 B
+    if lane == 31 {
+        *s_w.add(warp) = incl;
+    }
+    bar_sync();
+    if warp == 0 {
+        let ow = if lane < 8 { *s_w.add(lane) } else { 0 };
+        let mut wi = ow;
+        shup!(wi, 1); shup!(wi, 2); shup!(wi, 4);
+        if lane < 8 {
+            *s_w.add(8 + lane) = wi - ow;
         }
-        *num_tiles = nt;
+    }
+    bar_sync();
+
+    let base_t = *s_w.add(8 + warp) + (incl - my_tiles);
+    if tid == 255 {
+        *num_tiles = base_t + my_tiles;
+    }
+    let mut cur = beg;
+    let mut t = 0i32;
+    while t < my_tiles {
+        let rem = end - cur;
+        let cnt = if rem > BM { BM } else { rem };
+        let dst = (base_t + t) as usize;
+        *tile_exp.add(dst) = tid as i32;
+        *tile_start.add(dst) = cur;
+        *tile_count.add(dst) = cnt;
+        cur += cnt;
+        t += 1;
     }
 }
 
+/// 256-thread parallel BM=64 tile planner for HMMA MoE prefill (`M > 768`).
+/// Grid: (1, 1, 1), Block: (256, 1, 1), smem: 64 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn moe_plan_tiles_prefill(
+    offsets: *const i32,
+    perm: *const i32,
+    tile_exp: *mut i32,
+    tile_start: *mut i32,
+    tile_count: *mut i32,
+    num_tiles: *mut i32,
+    sorted_tok: *mut i32,
+    total_slots: i32,
+) {
+    plan_tiles_parallel::<64>(offsets, perm, tile_exp, tile_start, tile_count, num_tiles, sorted_tok, total_slots);
+}
+
+/// 256-thread parallel BM=32 tile planner for HMMA MoE prefill (`M = 193..768`).
+/// Grid: (1, 1, 1), Block: (256, 1, 1), smem: 64 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn moe_plan_tiles_prefill_bm32(
+    offsets: *const i32,
+    perm: *const i32,
+    tile_exp: *mut i32,
+    tile_start: *mut i32,
+    tile_count: *mut i32,
+    num_tiles: *mut i32,
+    sorted_tok: *mut i32,
+    total_slots: i32,
+) {
+    plan_tiles_parallel::<32>(offsets, perm, tile_exp, tile_start, tile_count, num_tiles, sorted_tok, total_slots);
+}
+
+/// 256-thread parallel BM=16 tile planner for HMMA MoE prefill (`M = 17..192`).
+/// Grid: (1, 1, 1), Block: (256, 1, 1), smem: 64 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn moe_plan_tiles_prefill_bm16(
+    offsets: *const i32,
+    perm: *const i32,
+    tile_exp: *mut i32,
+    tile_start: *mut i32,
+    tile_count: *mut i32,
+    num_tiles: *mut i32,
+    sorted_tok: *mut i32,
+    total_slots: i32,
+) {
+    plan_tiles_parallel::<16>(offsets, perm, tile_exp, tile_start, tile_count, num_tiles, sorted_tok, total_slots);
+}
+
 /// Double-buffered Pure-Rust SM70 HMMA.884 NVFP4 QPN2 W13 + SwiGLU prefill (`BM=64, BN_half=32, BK=32`).
-/// Each warp owns 32x16 gate + 32x16 up (`ag0, ag1, au0, au1`, RAW-free interleaved!).
-/// TRUE `.shared` `LDS.128`/`STS.128` + ZERO LUT register E2M1 dequant!
 /// Grid: (max_tiles, I_local / 32, 1), Block: (128, 1, 1), smem: 20480 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill(
@@ -83,14 +151,10 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill(
     if t_idx >= *num_tiles {
         return;
     }
-    const STRIDE_B: u32 = 80; // 40 f16 * 2 B (16-byte aligned, bank-conflict-free)
+    const STRIDE_B: u32 = 80;
     const SA_STAGE_B: u32 = 64 * STRIDE_B; // 5120 B
     const SB_STAGE_B: u32 = 32 * STRIDE_B; // 2560 B
 
-    // Double-buffered SMEM (2 * (5120 + 2560 + 2560) = 20480 B):
-    //   s_a[2][64][40]  @ 0, 5120
-    //   s_bg[2][32][40] @ 10240, 12800
-    //   s_bu[2][32][40] @ 15360, 17920
     let sb = smem_base_u32();
     let sa0 = sb;
     let sa1 = sb + SA_STAGE_B;
@@ -111,7 +175,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill(
     let nb0 = n_half * 2;
     let il_u = i_local as usize;
 
-    // A loader (128 threads load 64 rows x 4 u4 chunks -> 2 rows/thread!)
     let ar0 = tid >> 2;
     let ar1 = ar0 + 32;
     let ac8 = (tid & 3) * 8;
@@ -128,7 +191,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill(
         core::ptr::null()
     };
 
-    // B loader (128 threads = 64 rows [32 gate + 32 up] x 2 halves!)
     let b_row_id = tid >> 1;
     let b_hi = tid & 1;
     let is_up = b_row_id >= 32;
@@ -140,7 +202,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill(
     let s_base = (if is_up { up_scales } else { gate_scales }).add(tile_idx * 64 * 16 + r16);
     let b_st_off = local_n * STRIDE_B + b_hi * 32;
 
-    // 4 warps = 2M x 2N -> each warp covers 32M x 16N (ag0, ag1, au0, au1)
     let warp_m = (warp >> 1) * 32;
     let warp_n = (warp & 1) * 16;
     let qp_m = ((lane >> 2) & 1) * 8;
@@ -156,7 +217,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill(
     let mut au0 = [0.0f32; 8];
     let mut au1 = [0.0f32; 8];
 
-    // Prologue: stage 0
     {
         let av0 = if !a_row_ptr0.is_null() { ldg_u4(a_row_ptr0 as *const u32) } else { [0u32; 4] };
         let av1 = if !a_row_ptr1.is_null() { ldg_u4(a_row_ptr1 as *const u32) } else { [0u32; 4] };
@@ -192,7 +252,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill(
             sw_n = *s_base.add(kb_n * 16);
         }
 
-        // RAW-free interleaved k=0..3 then k=4..7 using LDS.64 (low reg pressure!)
         let mut kk_b = 0u32;
         while kk_b < 64 {
             let a0 = lds_u2(ca + a_row_b0 + kk_b);
@@ -238,10 +297,8 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill(
     store_pair(ag1, au1, (warp_m + 16) as usize);
 }
 
-/// Double-buffered ZERO-ATOMIC Pure-Rust SM70 HMMA.884 NVFP4 QPN2 W2 prefill (`BM=64, BN=128, BK=32`)!
-/// Exact 1:1 thread utilization: all 256 threads load 1 u4 of A AND load+dequant 16 nibbles of B!
-/// Multi-accumulator RAW-free HMMA (4 acc/warp: 32x32), plus COALESCED 128-bit `stg_u4` writeback
-/// into `w2_tmp[total_slots, H_dim]` via smem `s_out[64][128]` f16!
+/// Double-buffered ZERO-ATOMIC Pure-Rust SM70 HMMA.884 NVFP4 QPN2 W2 prefill (`BM=64, BN=128, BK=32`).
+/// Padded `272`-byte epilogue `s_out[64][136]` (`17,408 B <= 30,720 B`) eliminates 8-way bank conflicts.
 /// Grid: (max_tiles, H_dim / 128 = 16, 1), Block: (256, 1, 1), smem: 30720 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_f16(
@@ -262,13 +319,10 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_f16(
         return;
     }
     const STRIDE_B: u32 = 80;
+    const OUT_STRIDE_B: u32 = 272; // 128 * 2 + 16 B padding
     const SA_STAGE_B: u32 = 64 * STRIDE_B; // 5120 B
     const SB_STAGE_B: u32 = 128 * STRIDE_B; // 10240 B
 
-    // Double-buffered SMEM (2 * (5120 + 10240) = 30720 B):
-    //   s_a[2][64][40]  @ 0, 5120
-    //   s_b[2][128][40] @ 10240, 20480
-    // Epilogue reuses sb as s_out[64][128] f16 (16384 B <= 30720 B)!
     let sb = smem_base_u32();
     let sa0 = sb;
     let sa1 = sb + SA_STAGE_B;
@@ -289,8 +343,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_f16(
     let nb_h = h_u >> 4;
     let hb0 = h_tile * 8;
 
-    // 100% uniform 1:1 thread utilization:
-    // A: 64 rows x 4 u4 chunks = 256 u4 chunks
     let ar = tid >> 2;
     let ac8 = (tid & 3) * 8;
     let a_st_off = ar * STRIDE_B + ac8 * 2;
@@ -300,7 +352,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_f16(
         core::ptr::null()
     };
 
-    // B: 128 rows x 2 halves (16 nibbles each) = 256 halves
     let b_row = tid >> 1;
     let b_hi = tid & 1;
     let h_blk = hb0 + ((b_row as usize) >> 4);
@@ -310,7 +361,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_f16(
     let ds_base = down_scales.add(b_tile * n_ksteps * 16 + r16);
     let b_st_off = b_row * STRIDE_B + b_hi * 32;
 
-    // 8 warps = 2M x 4N -> each warp owns 32M x 32N (acc00, acc01, acc10, acc11)
     let warp_m = (warp >> 2) * 32;
     let warp_n = (warp & 3) * 32;
     let qp_m = ((lane >> 2) & 1) * 8;
@@ -322,7 +372,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_f16(
     let b_row_b0 = (warp_n + qp_n + group * 4 + t) * STRIDE_B;
     let b_row_b1 = b_row_b0 + 16 * STRIDE_B;
 
-    // Prologue: stage 0
     {
         let av = if !a_ptr.is_null() { ldg_u4(a_ptr as *const u32) } else { [0u32; 4] };
         sts_u4(sa0 + a_st_off, av);
@@ -353,7 +402,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_f16(
             sw_n = *ds_base.add(kb_n * 16);
         }
 
-        // RAW-free interleaved HMMA loop using LDS.64 (low reg pressure!)
         let mut kk_b = 0u32;
         while kk_b < 64 {
             let a0 = lds_u2(ca + a_row_b0 + kk_b);
@@ -377,7 +425,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_f16(
         kb = kb_n;
     }
 
-    // Coalesced epilogue via smem s_out[64][128] f16 (stride = 256 B) -> 4 x stg_u4 per thread!
     bar_sync();
     let r_base = group * 4 + (t & 1);
     let c_base = t & 2;
@@ -385,10 +432,10 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_f16(
         let r0 = rm + r_base;
         let r1 = r0 + 2;
         let c0 = (cn + c_base) * 2;
-        sts_u32(sb + r0 * 256 + c0, cvt_f32x2_to_f16x2(acc[0], acc[1]));
-        sts_u32(sb + r0 * 256 + c0 + 8, cvt_f32x2_to_f16x2(acc[4], acc[5]));
-        sts_u32(sb + r1 * 256 + c0, cvt_f32x2_to_f16x2(acc[2], acc[3]));
-        sts_u32(sb + r1 * 256 + c0 + 8, cvt_f32x2_to_f16x2(acc[6], acc[7]));
+        sts_u32(sb + r0 * OUT_STRIDE_B + c0, cvt_f32x2_to_f16x2(acc[0], acc[1]));
+        sts_u32(sb + r0 * OUT_STRIDE_B + c0 + 8, cvt_f32x2_to_f16x2(acc[4], acc[5]));
+        sts_u32(sb + r1 * OUT_STRIDE_B + c0, cvt_f32x2_to_f16x2(acc[2], acc[3]));
+        sts_u32(sb + r1 * OUT_STRIDE_B + c0 + 8, cvt_f32x2_to_f16x2(acc[6], acc[7]));
     };
     st_tile(acc00, warp_m +  0 + qp_m, warp_n +  0 + qp_n);
     st_tile(acc01, warp_m +  0 + qp_m, warp_n + 16 + qp_n);
@@ -402,7 +449,7 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_f16(
     while step < 4 {
         let r = (tid >> 4) + step * 16;
         if (r as usize) < rows {
-            let v = lds_u4(sb + r * 256 + oc * 2);
+            let v = lds_u4(sb + r * OUT_STRIDE_B + oc * 2);
             let dst_slot = *sorted_enc.add(m_start + (r as usize)) as usize;
             stg_u4(w2_tmp.add(dst_slot * h_u + gn) as *mut u32, v);
         }
@@ -410,12 +457,11 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_f16(
     }
 }
 
-/// Reduce 8 sorted MoE W2 outputs + shared expert * sigmoid -> FP16 + 128-bit P2P writeback!
+/// Reduce 8 MoE W2 outputs + shared expert * sigmoid -> FP16 + 128-bit P2P writeback.
 /// Grid: (M, 1, 1), Block: (256, 1, 1).
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn moe_reduce_8_shared_p2p_f16(
     w2_tmp: *const u16,
-    tok_to_sorted: *const i32,
     topk_w: *const f32,
     sh_out: *const u16,
     sh_sig: *const f32,
@@ -444,7 +490,6 @@ pub unsafe extern "ptx-kernel" fn moe_reduce_8_shared_p2p_f16(
     let mut k = 0usize;
     while k < 8 {
         let enc = ru * 8 + k;
-        let _ = tok_to_sorted;
         let wk = *topk_w.add(enc);
         let vv = ldg_u4(w2_tmp.add(enc * hu + col) as *const u32);
         let (a0, a1) = cvt_f16x2_to_f32x2(vv[0]);
@@ -469,56 +514,7 @@ pub unsafe extern "ptx-kernel" fn moe_reduce_8_shared_p2p_f16(
     }
 }
 
-/// BM=32 tile planner for HMMA MoE prefill (2x less zero-padding waste at M=512..2048!).
-/// Grid: (1, 1, 1), Block: (256, 1, 1), smem: 0 bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn moe_plan_tiles_prefill_bm32(
-    offsets: *const i32,
-    perm: *const i32,
-    topk_w: *const f32,
-    tile_exp: *mut i32,
-    tile_start: *mut i32,
-    tile_count: *mut i32,
-    num_tiles: *mut i32,
-    sorted_tok: *mut i32,
-    sorted_w: *mut f32,
-    tok_to_sorted: *mut i32,
-    total_slots: i32,
-) {
-    let tid = tid_x() as usize;
-    let ts = total_slots as usize;
-    let mut i = tid;
-    while i < ts {
-        let enc = *perm.add(i) as usize;
-        *sorted_tok.add(i) = (enc >> 3) as i32;
-        *sorted_w.add(i) = *topk_w.add(enc);
-        *tok_to_sorted.add(enc) = i as i32;
-        i += 256;
-    }
-    if tid == 0 {
-        let mut nt = 0i32;
-        let mut e = 0usize;
-        while e < 256 {
-            let beg = *offsets.add(e);
-            let end = *offsets.add(e + 1);
-            let mut cur = beg;
-            while cur < end {
-                let rem = end - cur;
-                let cnt = if rem > 32 { 32 } else { rem };
-                *tile_exp.add(nt as usize) = e as i32;
-                *tile_start.add(nt as usize) = cur;
-                *tile_count.add(nt as usize) = cnt;
-                nt += 1;
-                cur += cnt;
-            }
-            e += 1;
-        }
-        *num_tiles = nt;
-    }
-}
-
 /// Double-buffered Pure-Rust SM70 HMMA.884 NVFP4 QPN2 W13 + SwiGLU prefill (`BM=32, BN_half=32, BK=32`).
-/// Each warp owns 16x16 gate + 16x16 up (`ag0, au0` -> HALF the regs & smem vs BM=64!).
 /// Grid: (max_tiles, I_local / 32, 1), Block: (128, 1, 1), smem: 15360 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill_bm32(
@@ -563,7 +559,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill_bm32(
     let nb0 = n_half * 2;
     let il_u = i_local as usize;
 
-    // A loader: 128 threads = 32 rows x 4 u4 chunks (1 u4/thread!)
     let ar0 = tid >> 2;
     let ac8 = (tid & 3) * 8;
     let a_st_off = ar0 * STRIDE_B + ac8 * 2;
@@ -573,7 +568,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill_bm32(
         core::ptr::null()
     };
 
-    // B loader: 128 threads = 64 rows [32 gate + 32 up] x 2 halves
     let b_row_id = tid >> 1;
     let b_hi = tid & 1;
     let is_up = b_row_id >= 32;
@@ -585,7 +579,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill_bm32(
     let s_base = (if is_up { up_scales } else { gate_scales }).add(tile_idx * 64 * 16 + r16);
     let b_st_off = local_n * STRIDE_B + b_hi * 32;
 
-    // 4 warps = 2M x 2N -> each warp covers 16M x 16N (ag0, au0)
     let warp_m = (warp >> 1) * 16;
     let warp_n = (warp & 1) * 16;
     let qp_m = ((lane >> 2) & 1) * 8;
@@ -666,7 +659,8 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill_bm32(
     }
 }
 
-/// Double-buffered Pure-Rust SM70 HMMA.884 NVFP4 QPN2 W2 prefill (`BM=32, BN=128, BK=32`)!
+/// Double-buffered Pure-Rust SM70 HMMA.884 NVFP4 QPN2 W2 prefill (`BM=32, BN=128, BK=32`).
+/// Padded `272`-byte epilogue `s_out[32][136]` (`8,704 B <= 25,600 B`) eliminates 8-way bank conflicts.
 /// Grid: (max_tiles, H_dim / 128 = 16, 1), Block: (256, 1, 1), smem: 25600 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_bm32_f16(
@@ -687,6 +681,7 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_bm32_f16(
         return;
     }
     const STRIDE_B: u32 = 80;
+    const OUT_STRIDE_B: u32 = 272;
     const SA_STAGE_B: u32 = 32 * STRIDE_B;  // 2560 B
     const SB_STAGE_B: u32 = 128 * STRIDE_B; // 10240 B
 
@@ -710,7 +705,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_bm32_f16(
     let nb_h = h_u >> 4;
     let hb0 = h_tile * 8;
 
-    // A: 32 rows x 4 u4 chunks = 128 u4 chunks
     let load_a = tid < 128;
     let ar = tid >> 2;
     let ac8 = (tid & 3) * 8;
@@ -721,7 +715,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_bm32_f16(
         core::ptr::null()
     };
 
-    // B: 128 rows x 2 halves = 256 halves
     let b_row = tid >> 1;
     let b_hi = tid & 1;
     let h_blk = hb0 + ((b_row as usize) >> 4);
@@ -731,7 +724,6 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_bm32_f16(
     let ds_base = down_scales.add(b_tile * n_ksteps * 16 + r16);
     let b_st_off = b_row * STRIDE_B + b_hi * 32;
 
-    // 8 warps = 2M x 4N -> each warp owns 16M x 32N (acc00, acc01)
     let warp_m = (warp >> 2) * 16;
     let warp_n = (warp & 3) * 32;
     let qp_m = ((lane >> 2) & 1) * 8;
@@ -799,10 +791,10 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_bm32_f16(
         let r0 = rm + r_base;
         let r1 = r0 + 2;
         let c0 = (cn + c_base) * 2;
-        sts_u32(sb + r0 * 256 + c0, cvt_f32x2_to_f16x2(acc[0], acc[1]));
-        sts_u32(sb + r0 * 256 + c0 + 8, cvt_f32x2_to_f16x2(acc[4], acc[5]));
-        sts_u32(sb + r1 * 256 + c0, cvt_f32x2_to_f16x2(acc[2], acc[3]));
-        sts_u32(sb + r1 * 256 + c0 + 8, cvt_f32x2_to_f16x2(acc[6], acc[7]));
+        sts_u32(sb + r0 * OUT_STRIDE_B + c0, cvt_f32x2_to_f16x2(acc[0], acc[1]));
+        sts_u32(sb + r0 * OUT_STRIDE_B + c0 + 8, cvt_f32x2_to_f16x2(acc[4], acc[5]));
+        sts_u32(sb + r1 * OUT_STRIDE_B + c0, cvt_f32x2_to_f16x2(acc[2], acc[3]));
+        sts_u32(sb + r1 * OUT_STRIDE_B + c0 + 8, cvt_f32x2_to_f16x2(acc[6], acc[7]));
     };
     st_tile(acc00, warp_m + qp_m, warp_n + qp_n);
     st_tile(acc01, warp_m + qp_m, warp_n + 16 + qp_n);
@@ -814,7 +806,322 @@ pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_bm32_f16(
     while step < 2 {
         let r = (tid >> 4) + step * 16;
         if (r as usize) < rows {
-            let v = lds_u4(sb + r * 256 + oc * 2);
+            let v = lds_u4(sb + r * OUT_STRIDE_B + oc * 2);
+            let dst_slot = *sorted_enc.add(m_start + (r as usize)) as usize;
+            stg_u4(w2_tmp.add(dst_slot * h_u + gn) as *mut u32, v);
+        }
+        step += 1;
+    }
+}
+
+/// Double-buffered Pure-Rust SM70 HMMA.884 NVFP4 QPN2 W13 + SwiGLU prefill (`BM=16, BN_half=64, BK=32`).
+/// 4 warps = `1M x 4N` (each warp `16M x 16N` gate + `16M x 16N` up, `Grid.y = I_local / 64 = 4` -> HALF the CTAs!).
+/// Full 128-bit `ldg_u4` B-code loads (1 full 32-nibble row per thread) + 4 CTAs/SM occupancy (`23,040 B` SMEM).
+/// Grid: (max_tiles, I_local / 64, 1), Block: (128, 1, 1), smem: 23040 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn moe_nvfp4_w13_swiglu_hmma_prefill_bm16(
+    x: *const u16,
+    gate_codes: *const u32,
+    gate_scales: *const u32,
+    up_codes: *const u32,
+    up_scales: *const u32,
+    tile_exp: *const i32,
+    tile_start: *const i32,
+    tile_count: *const i32,
+    num_tiles: *const i32,
+    sorted_tok: *const i32,
+    act_sorted: *mut u16,
+    i_local: i32,
+) {
+    let t_idx = ctaid_x() as i32;
+    if t_idx >= *num_tiles {
+        return;
+    }
+    const STRIDE_B: u32 = 80;
+    const SA_STAGE_B: u32 = 16 * STRIDE_B; // 1280 B
+    const SB_STAGE_B: u32 = 64 * STRIDE_B; // 5120 B
+
+    // Double-buffered SMEM (2 * (1280 + 5120 + 5120) = 23040 B):
+    let sb = smem_base_u32();
+    let sa0 = sb;
+    let sa1 = sb + SA_STAGE_B;
+    let sbg0 = sb + 2 * SA_STAGE_B;
+    let sbg1 = sb + 2 * SA_STAGE_B + SB_STAGE_B;
+    let sbu0 = sb + 2 * SA_STAGE_B + 2 * SB_STAGE_B;
+    let sbu1 = sb + 2 * SA_STAGE_B + 3 * SB_STAGE_B;
+
+    let e = *tile_exp.add(t_idx as usize) as usize;
+    let m_start = *tile_start.add(t_idx as usize) as usize;
+    let rows = *tile_count.add(t_idx as usize) as usize;
+    let n_blk64 = ctaid_y() as usize;
+    let tid = tid_x();
+    let warp = tid >> 5;
+    let lane = tid & 31;
+
+    let nb_total = (i_local as usize) >> 4;
+    let nb0 = n_blk64 * 4;
+    let il_u = i_local as usize;
+
+    // A loader: first 64 threads load 16 rows x 4 u4 chunks
+    let load_a = tid < 64;
+    let ar0 = tid >> 2;
+    let ac8 = (tid & 3) * 8;
+    let a_st_off = ar0 * STRIDE_B + ac8 * 2;
+    let a_row_ptr = if load_a && (ar0 as usize) < rows {
+        x.add((*sorted_tok.add(m_start + (ar0 as usize)) as usize) * 2048 + (ac8 as usize))
+    } else {
+        core::ptr::null()
+    };
+
+    // B loader: 128 threads = 64 gate rows + 64 up rows (each thread loads 1 full 32-nibble row via ldg_u4!)
+    let is_up = tid >= 64;
+    let local_n = tid & 63;
+    let n_blk = nb0 + ((local_n as usize) >> 4);
+    let r16 = (local_n as usize) & 15;
+    let tile_idx = e * nb_total + n_blk;
+    let c_base = (if is_up { up_codes } else { gate_codes }).add(tile_idx * 64 * 64 + r16 * 4);
+    let s_base = (if is_up { up_scales } else { gate_scales }).add(tile_idx * 64 * 16 + r16);
+    let b_st_off = local_n * STRIDE_B;
+
+    // 4 warps = 1M x 4N -> each warp covers 16M x 16N (ag0, au0)
+    let warp_n = warp * 16;
+    let qp_m = ((lane >> 2) & 1) * 8;
+    let qp_n = ((lane >> 3) & 1) * 8;
+    let group = lane >> 4;
+    let t = lane & 3;
+    let a_row_b = (qp_m + group * 4 + t) * STRIDE_B;
+    let b_row_b = (warp_n + qp_n + group * 4 + t) * STRIDE_B;
+
+    let mut ag0 = [0.0f32; 8];
+    let mut au0 = [0.0f32; 8];
+
+    {
+        if load_a {
+            let av = if !a_row_ptr.is_null() { ldg_u4(a_row_ptr as *const u32) } else { [0u32; 4] };
+            sts_u4(sa0 + a_st_off, av);
+        }
+        let cv = ldg_u4(c_base);
+        let sw = *s_base;
+        let s0 = sw & 0xFFFF;
+        let s1 = sw >> 16;
+        let dst_b = (if is_up { sbu0 } else { sbg0 }) + b_st_off;
+        deq_e2m1_16_sts(cv[0], cv[1], s0 | (s0 << 16), dst_b);
+        deq_e2m1_16_sts(cv[2], cv[3], s1 | (s1 << 16), dst_b + 32);
+    }
+    bar_sync();
+
+    let mut stage = 0u32;
+    let mut kb = 0usize;
+    while kb < 64 {
+        let (ca, cbg, cbu, na, nbg, nbu) = if stage == 0 {
+            (sa0, sbg0, sbu0, sa1, sbg1, sbu1)
+        } else {
+            (sa1, sbg1, sbu1, sa0, sbg0, sbu0)
+        };
+        let kb_n = kb + 1;
+        let has_next = kb_n < 64;
+
+        let mut av_n = [0u32; 4];
+        let mut cv_n = [0u32; 4];
+        let mut sw_n = 0u32;
+        if has_next {
+            if !a_row_ptr.is_null() { av_n = ldg_u4(a_row_ptr.add(kb_n * 32) as *const u32); }
+            cv_n = ldg_u4(c_base.add(kb_n * 64));
+            sw_n = *s_base.add(kb_n * 16);
+        }
+
+        let mut kk_b = 0u32;
+        while kk_b < 64 {
+            let a0 = lds_u2(ca + a_row_b + kk_b);
+            let gv = lds_u2(cbg + b_row_b + kk_b);
+            let uv = lds_u2(cbu + b_row_b + kk_b);
+            ag0 = mma_m8n8k4_row_col_f32(a0[0], a0[1], gv[0], gv[1], ag0);
+            au0 = mma_m8n8k4_row_col_f32(a0[0], a0[1], uv[0], uv[1], au0);
+            kk_b += 8;
+        }
+
+        if has_next {
+            if load_a { sts_u4(na + a_st_off, av_n); }
+            let s0 = sw_n & 0xFFFF;
+            let s1 = sw_n >> 16;
+            let dst_b = (if is_up { nbu } else { nbg }) + b_st_off;
+            deq_e2m1_16_sts(cv_n[0], cv_n[1], s0 | (s0 << 16), dst_b);
+            deq_e2m1_16_sts(cv_n[2], cv_n[3], s1 | (s1 << 16), dst_b + 32);
+            bar_sync();
+        }
+        stage ^= 1;
+        kb = kb_n;
+    }
+
+    let c0 = n_blk64 * 64 + ((warp_n + qp_n + (t & 2)) as usize);
+    let c4 = c0 + 4;
+    let r0 = (qp_m + group * 4 + (t & 1)) as usize;
+    let r1 = r0 + 2;
+    if r0 < rows {
+        let base = act_sorted.add((m_start + r0) * il_u);
+        *(base.add(c0) as *mut u32) = cvt_f32x2_to_f16x2(fast_silu(ag0[0]) * au0[0], fast_silu(ag0[1]) * au0[1]);
+        *(base.add(c4) as *mut u32) = cvt_f32x2_to_f16x2(fast_silu(ag0[4]) * au0[4], fast_silu(ag0[5]) * au0[5]);
+    }
+    if r1 < rows {
+        let base = act_sorted.add((m_start + r1) * il_u);
+        *(base.add(c0) as *mut u32) = cvt_f32x2_to_f16x2(fast_silu(ag0[2]) * au0[2], fast_silu(ag0[3]) * au0[3]);
+        *(base.add(c4) as *mut u32) = cvt_f32x2_to_f16x2(fast_silu(ag0[6]) * au0[6], fast_silu(ag0[7]) * au0[7]);
+    }
+}
+
+/// Double-buffered Pure-Rust SM70 HMMA.884 NVFP4 QPN2 W2 prefill (`BM=16, BN=128, BK=32`).
+/// 4 warps = `1M x 4N` (`Block: (128, 1, 1)`, half the threadblock of BM=32, 128-bit `ldg_u4` B loads,
+/// padded `272`-byte epilogue `s_out[16][136]`, `23,040 B` SMEM -> 4 CTAs/SM).
+/// Grid: (max_tiles, H_dim / 128 = 16, 1), Block: (128, 1, 1), smem: 23040 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn moe_nvfp4_w2_hmma_prefill_bm16_f16(
+    act_sorted: *const u16,
+    down_codes: *const u32,
+    down_scales: *const u32,
+    tile_exp: *const i32,
+    tile_start: *const i32,
+    tile_count: *const i32,
+    num_tiles: *const i32,
+    sorted_enc: *const i32,
+    w2_tmp: *mut u16,
+    h_dim: i32,
+    i_local: i32,
+) {
+    let t_idx = ctaid_x() as i32;
+    if t_idx >= *num_tiles {
+        return;
+    }
+    const STRIDE_B: u32 = 80;
+    const OUT_STRIDE_B: u32 = 272;
+    const SA_STAGE_B: u32 = 16 * STRIDE_B;  // 1280 B
+    const SB_STAGE_B: u32 = 128 * STRIDE_B; // 10240 B
+
+    let sb = smem_base_u32();
+    let sa0 = sb;
+    let sa1 = sb + SA_STAGE_B;
+    let sb0 = sb + 2 * SA_STAGE_B;
+    let sb1 = sb + 2 * SA_STAGE_B + SB_STAGE_B;
+
+    let e = *tile_exp.add(t_idx as usize) as usize;
+    let m_start = *tile_start.add(t_idx as usize) as usize;
+    let rows = *tile_count.add(t_idx as usize) as usize;
+    let h_tile = ctaid_y() as usize;
+    let tid = tid_x();
+    let warp = tid >> 5;
+    let lane = tid & 31;
+
+    let h_u = h_dim as usize;
+    let il_u = i_local as usize;
+    let n_ksteps = il_u >> 5;
+    let nb_h = h_u >> 4;
+    let hb0 = h_tile * 8;
+
+    let load_a = tid < 64;
+    let ar = tid >> 2;
+    let ac8 = (tid & 3) * 8;
+    let a_st_off = ar * STRIDE_B + ac8 * 2;
+    let a_ptr = if load_a && (ar as usize) < rows {
+        act_sorted.add((m_start + (ar as usize)) * il_u + (ac8 as usize))
+    } else {
+        core::ptr::null()
+    };
+
+    // B: 128 rows x 32 nibbles across 128 threads -> 1 full 32-nibble row per thread via ldg_u4!
+    let b_row = tid;
+    let h_blk = hb0 + ((b_row as usize) >> 4);
+    let r16 = (b_row as usize) & 15;
+    let b_tile = e * nb_h + h_blk;
+    let dc_base = down_codes.add(b_tile * n_ksteps * 64 + r16 * 4);
+    let ds_base = down_scales.add(b_tile * n_ksteps * 16 + r16);
+    let b_st_off = b_row * STRIDE_B;
+
+    // 4 warps = 1M x 4N -> each warp owns 16M x 32N (acc00, acc01)
+    let warp_n = warp * 32;
+    let qp_m = ((lane >> 2) & 1) * 8;
+    let qp_n = ((lane >> 3) & 1) * 8;
+    let group = lane >> 4;
+    let t = lane & 3;
+    let a_row_b = (qp_m + group * 4 + t) * STRIDE_B;
+    let b_row_b0 = (warp_n + qp_n + group * 4 + t) * STRIDE_B;
+    let b_row_b1 = b_row_b0 + 16 * STRIDE_B;
+
+    {
+        if load_a {
+            let av = if !a_ptr.is_null() { ldg_u4(a_ptr as *const u32) } else { [0u32; 4] };
+            sts_u4(sa0 + a_st_off, av);
+        }
+        let cv = ldg_u4(dc_base);
+        let sw = *ds_base;
+        let s0 = sw & 0xFFFF;
+        let s1 = sw >> 16;
+        deq_e2m1_16_sts(cv[0], cv[1], s0 | (s0 << 16), sb0 + b_st_off);
+        deq_e2m1_16_sts(cv[2], cv[3], s1 | (s1 << 16), sb0 + b_st_off + 32);
+    }
+    bar_sync();
+
+    let mut acc00 = [0.0f32; 8];
+    let mut acc01 = [0.0f32; 8];
+    let mut stage = 0u32;
+    let mut kb = 0usize;
+    while kb < n_ksteps {
+        let (ca, cb, na, nb) = if stage == 0 { (sa0, sb0, sa1, sb1) } else { (sa1, sb1, sa0, sb0) };
+        let kb_n = kb + 1;
+        let has_next = kb_n < n_ksteps;
+
+        let mut av_n = [0u32; 4];
+        let mut cv_n = [0u32; 4];
+        let mut sw_n = 0u32;
+        if has_next {
+            if !a_ptr.is_null() { av_n = ldg_u4(a_ptr.add(kb_n * 32) as *const u32); }
+            cv_n = ldg_u4(dc_base.add(kb_n * 64));
+            sw_n = *ds_base.add(kb_n * 16);
+        }
+
+        let mut kk_b = 0u32;
+        while kk_b < 64 {
+            let a0 = lds_u2(ca + a_row_b + kk_b);
+            let b0 = lds_u2(cb + b_row_b0 + kk_b);
+            let b1 = lds_u2(cb + b_row_b1 + kk_b);
+            acc00 = mma_m8n8k4_row_col_f32(a0[0], a0[1], b0[0], b0[1], acc00);
+            acc01 = mma_m8n8k4_row_col_f32(a0[0], a0[1], b1[0], b1[1], acc01);
+            kk_b += 8;
+        }
+
+        if has_next {
+            if load_a { sts_u4(na + a_st_off, av_n); }
+            let s0 = sw_n & 0xFFFF;
+            let s1 = sw_n >> 16;
+            deq_e2m1_16_sts(cv_n[0], cv_n[1], s0 | (s0 << 16), nb + b_st_off);
+            deq_e2m1_16_sts(cv_n[2], cv_n[3], s1 | (s1 << 16), nb + b_st_off + 32);
+            bar_sync();
+        }
+        stage ^= 1;
+        kb = kb_n;
+    }
+
+    bar_sync();
+    let r_base = group * 4 + (t & 1);
+    let c_base = t & 2;
+    let st_tile = |acc: [f32; 8], cn: u32| {
+        let r0 = qp_m + r_base;
+        let r1 = r0 + 2;
+        let c0 = (cn + c_base) * 2;
+        sts_u32(sb + r0 * OUT_STRIDE_B + c0, cvt_f32x2_to_f16x2(acc[0], acc[1]));
+        sts_u32(sb + r0 * OUT_STRIDE_B + c0 + 8, cvt_f32x2_to_f16x2(acc[4], acc[5]));
+        sts_u32(sb + r1 * OUT_STRIDE_B + c0, cvt_f32x2_to_f16x2(acc[2], acc[3]));
+        sts_u32(sb + r1 * OUT_STRIDE_B + c0 + 8, cvt_f32x2_to_f16x2(acc[6], acc[7]));
+    };
+    st_tile(acc00, warp_n + qp_n);
+    st_tile(acc01, warp_n + 16 + qp_n);
+    bar_sync();
+
+    let oc = (tid & 15) * 8;
+    let gn = h_tile * 128 + (oc as usize);
+    let mut step = 0u32;
+    while step < 2 {
+        let r = (tid >> 4) + step * 8;
+        if (r as usize) < rows {
+            let v = lds_u4(sb + r * OUT_STRIDE_B + oc * 2);
             let dst_slot = *sorted_enc.add(m_start + (r as usize)) as usize;
             stg_u4(w2_tmp.add(dst_slot * h_u + gn) as *mut u32, v);
         }

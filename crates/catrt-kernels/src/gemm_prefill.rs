@@ -148,7 +148,7 @@ pub unsafe extern "ptx-kernel" fn gemm_fp16_hmma_128x128_v2(
         // General boundary / tail path using identical XOR-swizzled layout.
         let load_tile = |dst_a: u32, dst_b: u32, k0: usize| {
             let gk = k0 + (lc as usize);
-            let full_k = gk + 8 <= k_u;
+            let full_k = (gk + 8 <= k_u) && ((k_u & 7) == 0);
             let mut h = 0usize;
             while h < 2 {
                 let r = (lr0 as usize) + h * 64;
@@ -226,18 +226,19 @@ pub unsafe extern "ptx-kernel" fn gemm_fp16_hmma_128x128_v2(
         }
     }
 
-    // Coalesced epilogue via smem s_out[128][128] f16 (32768 B == 32768 B)
+    // Coalesced bank-conflict-free epilogue via smem s_out[128][136] f16 (stride 272 B -> 34816 B <= 48 KiB, 2 CTAs/SM!)
     bar_sync();
+    const SO128_B: u32 = 272;
     let r_base = group * 4 + (t & 1);
     let c_base = t & 2;
     let st_tile = |acc: [f32; 8], rm: u32, cn: u32| {
         let r0 = rm + r_base;
         let r1 = r0 + 2;
         let c0 = (cn + c_base) * 2;
-        sts_u32(sb + r0 * 256 + c0, cvt_f32x2_to_f16x2(acc[0], acc[1]));
-        sts_u32(sb + r0 * 256 + c0 + 8, cvt_f32x2_to_f16x2(acc[4], acc[5]));
-        sts_u32(sb + r1 * 256 + c0, cvt_f32x2_to_f16x2(acc[2], acc[3]));
-        sts_u32(sb + r1 * 256 + c0 + 8, cvt_f32x2_to_f16x2(acc[6], acc[7]));
+        sts_u32(sb + r0 * SO128_B + c0, cvt_f32x2_to_f16x2(acc[0], acc[1]));
+        sts_u32(sb + r0 * SO128_B + c0 + 8, cvt_f32x2_to_f16x2(acc[4], acc[5]));
+        sts_u32(sb + r1 * SO128_B + c0, cvt_f32x2_to_f16x2(acc[2], acc[3]));
+        sts_u32(sb + r1 * SO128_B + c0 + 8, cvt_f32x2_to_f16x2(acc[6], acc[7]));
     };
     st_tile(acc00, warp_m +  0 + qp_m, warp_n +  0 + qp_n);
     st_tile(acc01, warp_m +  0 + qp_m, warp_n + 16 + qp_n);
@@ -258,7 +259,7 @@ pub unsafe extern "ptx-kernel" fn gemm_fp16_hmma_128x128_v2(
         let r = (tid >> 4) + step * 16;
         let gm = block_m + (r as usize);
         if gm < m_u {
-            let so_off = sb + r * 256 + oc * 2;
+            let so_off = sb + r * SO128_B + oc * 2;
             if full_n {
                 let v = lds_u4(so_off);
                 let dst_off = (gm * n_u + gn) >> 1;
@@ -332,7 +333,7 @@ pub unsafe extern "ptx-kernel" fn gemm_fp16_hmma_64x64(
 
     let load_tile = |dst_a: u32, dst_b: u32, k0: usize| {
         let gk = k0 + (lc as usize);
-        let full_k = gk + 8 <= k_u;
+        let full_k = (gk + 8 <= k_u) && ((k_u & 7) == 0);
         let mut h = 0usize;
         while h < 2 {
             let r = (lr0 as usize) + h * 32;
@@ -374,7 +375,7 @@ pub unsafe extern "ptx-kernel" fn gemm_fp16_hmma_64x64(
         let (cur_a, cur_b, nxt_a, nxt_b) = if stage == 0 { (as0, bs0, as1, bs1) } else { (as1, bs1, as0, bs0) };
         let k_next = k0 + 32;
         let has_next = k_next < k_u;
-        let full_next = has_next && (k_next + (lc as usize) + 8 <= k_u);
+        let full_next = has_next && (k_next + (lc as usize) + 8 <= k_u) && ((k_u & 7) == 0);
         let mut pa0 = [0u32; 4]; let mut pa1 = [0u32; 4];
         let mut pb0 = [0u32; 4]; let mut pb1 = [0u32; 4];
         if full_next {
@@ -418,15 +419,16 @@ pub unsafe extern "ptx-kernel" fn gemm_fp16_hmma_64x64(
     }
 
     bar_sync();
+    const SO64_B: u32 = 144; // 72 f16 = 144 B (9216 B <= 20480 B -> 0 extra SMEM, zero 8-way bank conflicts!)
     let r_base = group * 4 + (t & 1);
     let c_base = t & 2;
     let st_tile = |acc: [f32; 8], rm: u32, cn: u32| {
         let r0 = rm + r_base; let r1 = r0 + 2;
         let c0 = (cn + c_base) * 2;
-        sts_u32(sb + r0 * 128 + c0, cvt_f32x2_to_f16x2(acc[0], acc[1]));
-        sts_u32(sb + r0 * 128 + c0 + 8, cvt_f32x2_to_f16x2(acc[4], acc[5]));
-        sts_u32(sb + r1 * 128 + c0, cvt_f32x2_to_f16x2(acc[2], acc[3]));
-        sts_u32(sb + r1 * 128 + c0 + 8, cvt_f32x2_to_f16x2(acc[6], acc[7]));
+        sts_u32(sb + r0 * SO64_B + c0, cvt_f32x2_to_f16x2(acc[0], acc[1]));
+        sts_u32(sb + r0 * SO64_B + c0 + 8, cvt_f32x2_to_f16x2(acc[4], acc[5]));
+        sts_u32(sb + r1 * SO64_B + c0, cvt_f32x2_to_f16x2(acc[2], acc[3]));
+        sts_u32(sb + r1 * SO64_B + c0 + 8, cvt_f32x2_to_f16x2(acc[6], acc[7]));
     };
     st_tile(acc00, warp_m +  0 + qp_m, warp_n +  0 + qp_n);
     st_tile(acc01, warp_m +  0 + qp_m, warp_n + 16 + qp_n);
@@ -443,7 +445,7 @@ pub unsafe extern "ptx-kernel" fn gemm_fp16_hmma_64x64(
         let r = (tid >> 3) + step * 16;
         let gm = block_m + (r as usize);
         if gm < m_u {
-            let so_off = sb + r * 128 + oc * 2;
+            let so_off = sb + r * SO64_B + oc * 2;
             if full_n {
                 let v = lds_u4(so_off);
                 let dst_off = (gm * n_u + gn) >> 1;
@@ -494,6 +496,7 @@ pub unsafe extern "ptx-kernel" fn gemm_fp16_hmma_64x64_splitk(
     let block_m = (ctaid_y() as usize) * 64;
     let block_n = (ctaid_x() as usize) * 64;
     let z = ctaid_z() as usize;
+    if k_splits <= 0 { return; }
     let ks = k_splits as usize;
     let m_u = m as usize;
     let n_u = n as usize;
@@ -522,7 +525,7 @@ pub unsafe extern "ptx-kernel" fn gemm_fp16_hmma_64x64_splitk(
 
     let load_tile = |dst_a: u32, dst_b: u32, k0: usize| {
         let gk = k0 + (lc as usize);
-        let full_k = gk + 8 <= k_end;
+        let full_k = (gk + 8 <= k_end) && ((k_u & 7) == 0);
         let mut h = 0usize;
         while h < 2 {
             let r = (lr0 as usize) + h * 32;
@@ -565,7 +568,7 @@ pub unsafe extern "ptx-kernel" fn gemm_fp16_hmma_64x64_splitk(
             let (cur_a, cur_b, nxt_a, nxt_b) = if stage == 0 { (as0, bs0, as1, bs1) } else { (as1, bs1, as0, bs0) };
             let k_next = k0 + 32;
             let has_next = k_next < k_end;
-            let full_next = has_next && (k_next + (lc as usize) + 8 <= k_end);
+            let full_next = has_next && (k_next + (lc as usize) + 8 <= k_end) && ((k_u & 7) == 0);
             let mut pa0 = [0u32; 4]; let mut pa1 = [0u32; 4];
             let mut pb0 = [0u32; 4]; let mut pb1 = [0u32; 4];
             if full_next {

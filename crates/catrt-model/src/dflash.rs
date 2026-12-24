@@ -32,51 +32,51 @@ pub const DF_ROPE_THETA: f64 = 1.0e7;
 pub const DF_AUX_LAYERS: [usize; 5] = [20, 24, 28, 32, 36];
 
 pub struct DFlashLayerWeights {
-    pub input_ln: DeviceBuf,        // [2048] f16
-    pub post_attn_ln: DeviceBuf,    // [2048] f16
-    pub attn_base_s0: DeviceBuf,    // [2, 2048] f16
-    pub attn_base_s1: DeviceBuf,    // [2, 2048] f16
-    pub attn_conv_proj_w: DeviceBuf,// [512, 2048] f16
+    pub input_ln: DeviceBuf,                  // [2048] f16
+    pub post_attn_ln: DeviceBuf,              // [2048] f16
+    pub attn_base_s0: DeviceBuf,              // [2, 2048] f16
+    pub attn_base_s1: DeviceBuf,              // [2, 2048] f16
+    pub attn_conv_proj_w: Option<DeviceBuf>,  // [512, 2048] f16 (freed after packing)
     pub attn_conv_proj_packed: DeviceBuf,
-    pub qkv_w: DeviceBuf,           // [1280, 2048] f16 (q:0..1024, k:1024..1152, v:1152..1280)
-    pub qkv_packed: DeviceBuf,      // [80, 128, 16, 16] f16
-    pub q_norm: DeviceBuf,          // [128] f16
-    pub k_norm: DeviceBuf,          // [128] f16
-    pub o_w: DeviceBuf,             // [2048, 1024] f16
+    pub qkv_w: Option<DeviceBuf>,             // [1280, 2048] f16 (freed after packing)
+    pub qkv_packed: DeviceBuf,                // [80, 128, 16, 16] f16
+    pub q_norm: DeviceBuf,                    // [128] f16
+    pub k_norm: DeviceBuf,                    // [128] f16
+    pub o_w: Option<DeviceBuf>,               // [2048, 1024] f16 (freed after packing)
     pub o_packed: DeviceBuf,
-    pub mlp_base_s0: DeviceBuf,     // [2, 2048] f16
-    pub mlp_base_s1: DeviceBuf,     // [2, 2048] f16
-    pub mlp_conv_proj_w: DeviceBuf, // [512, 2048] f16
+    pub mlp_base_s0: DeviceBuf,               // [2, 2048] f16
+    pub mlp_base_s1: DeviceBuf,               // [2, 2048] f16
+    pub mlp_conv_proj_w: Option<DeviceBuf>,   // [512, 2048] f16 (freed after packing)
     pub mlp_conv_proj_packed: DeviceBuf,
-    pub gate_up_w: DeviceBuf,       // [6144, 2048] f16 (gate:0..3072, up:3072..6144)
-    pub gate_up_packed: DeviceBuf,  // [384, 128, 16, 16] f16
-    pub down_w: DeviceBuf,          // [2048, 3072] f16
+    pub gate_up_w: Option<DeviceBuf>,         // [6144, 2048] f16 (freed after packing)
+    pub gate_up_packed: DeviceBuf,            // [384, 128, 16, 16] f16
+    pub down_w: Option<DeviceBuf>,            // [2048, 3072] f16 (freed after packing)
     pub down_packed: DeviceBuf,
 }
 
 pub struct DFlashWeights {
-    pub fc_w: DeviceBuf,            // [2048, 10240] f16
-    pub hidden_norm_w: DeviceBuf,   // [2048] f16
-    pub norm_w: DeviceBuf,          // [2048] f16
-    pub fused_ctx_kv_w: DeviceBuf,  // [1280, 2048] f16 (5 * [K(128), V(128)])
-    pub k_norm_w_5l: DeviceBuf,     // [5, 128] f16
+    pub fc_w: DeviceBuf,                      // [2048, 10240] f16
+    pub hidden_norm_w: DeviceBuf,             // [2048] f16
+    pub norm_w: DeviceBuf,                    // [2048] f16
+    pub fused_ctx_kv_w: DeviceBuf,            // [1280, 2048] f16 (5 * [K(128), V(128)])
+    pub k_norm_w_5l: DeviceBuf,               // [5, 128] f16
     pub layers: Vec<DFlashLayerWeights>,
-    pub sel_hidden_proj_w: DeviceBuf,// [256, 2048] f16
-    pub sel_pred_cb: DeviceBuf,     // [248320, 256] f16
-    pub sel_succ_cb: DeviceBuf,     // [248320, 256] f16
-    pub inv_freqs: DeviceBuf,       // [64] f32
+    pub sel_hidden_proj_w: Option<DeviceBuf>, // [256, 2048] f16 (freed after packing)
+    pub sel_hidden_proj_packed: DeviceBuf,    // [16, 128, 16, 16] f16
+    pub sel_pred_cb: DeviceBuf,               // [248320, 256] f16
+    pub sel_succ_cb: DeviceBuf,               // [248320, 256] f16
+    pub inv_freqs: DeviceBuf,                 // [64] f32
 }
 
 pub struct DFlashScratch {
     pub aux_tap_buf: DeviceBuf,     // [8, 10240] f16
     pub aux_prefill_buf: DeviceBuf, // [MAX_BATCH_TOKENS, 10240] f16
     pub ctx_pos: DeviceBuf,         // [8] i32
-    pub ctx_pos_prefill: DeviceBuf, // [MAX_BATCH_TOKENS] i32
-    pub ctx_h: DeviceBuf,           // [8, 2048] f16
-    pub ctx_norm: DeviceBuf,        // [8, 2048] f16
-    pub ctx_kv_flat: DeviceBuf,     // [8, 1280] f16
-    pub kv_cache_5l: DeviceBuf,     // [5, 2, 2048, 128] f16 (5.24 MB!)
-    pub kv_cache_5l_b2: DeviceBuf,  // slot 1 DFlash2 KV cache (5.24 MB!)
+    pub ctx_h: DeviceBuf,           // [DF_WINDOW, 2048] f16 (batched prefill + decode context push!)
+    pub ctx_norm: DeviceBuf,        // [DF_WINDOW, 2048] f16
+    pub ctx_kv_flat: DeviceBuf,     // [DF_WINDOW, 1280] f16
+    pub kv_cache_5l: DeviceBuf,     // [5, 2, 2048, 128] f16 (slot 0: 5.24 MB)
+    pub kv_cache_5l_b2: DeviceBuf,  // [5, 2, 2048, 128] f16 (slot 1: 5.24 MB)
 
     pub q_tok_ids: DeviceBuf,       // [8] i32
     pub anchor_id: DeviceBuf,       // [1] i32
@@ -95,7 +95,6 @@ pub struct DFlashScratch {
     pub mlp_inter: DeviceBuf,       // [8, 3072] f16
     pub row_scales: DeviceBuf,      // [8] f32
     pub peer_row_scales: DeviceBuf, // [8] f32
-    pub splitk_f32: DeviceBuf,      // [8, 8, 2048] f32 (for small-N split-K if ever needed)
 
     // Top-16 LM head + CandidateSelector
     pub tk_blk_vals: DeviceBuf,     // [8, 256 * 16] f32
@@ -218,21 +217,21 @@ pub fn load_dflash_weights(
             post_attn_ln: upload(&pln)?,
             attn_base_s0: ab_s0,
             attn_base_s1: ab_s1,
-            attn_conv_proj_w: upload(&ap)?,
+            attn_conv_proj_w: Some(upload(&ap)?),
             attn_conv_proj_packed: DeviceBuf::alloc(512 * H_DIM * 2)?,
-            qkv_w: upload(&qkv)?,
+            qkv_w: Some(upload(&qkv)?),
             qkv_packed: DeviceBuf::alloc(1280 * H_DIM * 2)?,
             q_norm: upload(&qn)?,
             k_norm: upload(&kn)?,
-            o_w: upload(&o_loc)?,
+            o_w: Some(upload(&o_loc)?),
             o_packed: DeviceBuf::alloc(H_DIM * 1024 * 2)?,
             mlp_base_s0: mb_s0,
             mlp_base_s1: mb_s1,
-            mlp_conv_proj_w: upload(&mp)?,
+            mlp_conv_proj_w: Some(upload(&mp)?),
             mlp_conv_proj_packed: DeviceBuf::alloc(512 * H_DIM * 2)?,
-            gate_up_w: upload(&gu)?,
+            gate_up_w: Some(upload(&gu)?),
             gate_up_packed: DeviceBuf::alloc(2 * DF_I_LOCAL * H_DIM * 2)?,
-            down_w: upload(&d_loc)?,
+            down_w: Some(upload(&d_loc)?),
             down_packed: DeviceBuf::alloc(H_DIM * DF_I_LOCAL * 2)?,
         });
     }
@@ -255,7 +254,8 @@ pub fn load_dflash_weights(
         fused_ctx_kv_w: upload(&fused_ctx_kv)?,
         k_norm_w_5l: upload(&k_norm_5l)?,
         layers,
-        sel_hidden_proj_w: upload(&shp)?,
+        sel_hidden_proj_w: Some(upload(&shp)?),
+        sel_hidden_proj_packed: DeviceBuf::alloc(DF_SEL_RANK * H_DIM * 2)?,
         sel_pred_cb: upload(&spred)?,
         sel_succ_cb: upload(&ssucc)?,
         inv_freqs: upload(&inv_freqs_host)?,
@@ -270,10 +270,9 @@ impl DFlashScratch {
             aux_tap_buf: a(DF_BLOCK_SIZE * 5 * H_DIM * 2)?,
             aux_prefill_buf: a(crate::engine::MAX_BATCH_TOKENS * 5 * H_DIM * 2)?,
             ctx_pos: a(DF_BLOCK_SIZE * 4)?,
-            ctx_pos_prefill: a(crate::engine::MAX_BATCH_TOKENS * 4)?,
-            ctx_h: a(DF_BLOCK_SIZE * H_DIM * 2)?,
-            ctx_norm: a(DF_BLOCK_SIZE * H_DIM * 2)?,
-            ctx_kv_flat: a(DF_BLOCK_SIZE * 1280 * 2)?,
+            ctx_h: a(DF_WINDOW * H_DIM * 2)?,
+            ctx_norm: a(DF_WINDOW * H_DIM * 2)?,
+            ctx_kv_flat: a(DF_WINDOW * 1280 * 2)?,
             kv_cache_5l: a(DF_NUM_LAYERS * 2 * DF_WINDOW * DF_D * 2)?,
             kv_cache_5l_b2: a(DF_NUM_LAYERS * 2 * DF_WINDOW * DF_D * 2)?,
             q_tok_ids: a(DF_BLOCK_SIZE * 4)?,
@@ -293,7 +292,6 @@ impl DFlashScratch {
             mlp_inter: a(DF_BLOCK_SIZE * DF_I_LOCAL * 2)?,
             row_scales: a(DF_BLOCK_SIZE * 4)?,
             peer_row_scales: a(DF_BLOCK_SIZE * 4)?,
-            splitk_f32: a(8 * DF_BLOCK_SIZE * H_DIM * 4)?,
             tk_blk_vals: a(DF_BLOCK_SIZE * DF_LM_TOPK_BLOCKS * DF_SEL_TOPK * 4)?,
             tk_blk_ids: a(DF_BLOCK_SIZE * DF_LM_TOPK_BLOCKS * DF_SEL_TOPK * 4)?,
             tk_loc_vals: a(DF_BLOCK_SIZE * DF_SEL_TOPK * 4)?,
@@ -314,6 +312,7 @@ impl DFlashScratch {
     }
 
     pub fn reset_slot(&self, slot: usize, stream: &CudaStream) -> Result<(), String> {
+        assert!(slot < 2, "DFlash2 KV cache only allocated for slots 0..2 (got {slot})");
         if slot == 0 {
             self.kv_cache_5l.zero_async(stream)
         } else {
@@ -322,6 +321,7 @@ impl DFlashScratch {
     }
 
     pub fn kv_ptr_for_slot(&self, slot: usize) -> CUdeviceptr {
+        assert!(slot < 2, "DFlash2 KV cache only allocated for slots 0..2 (got {slot})");
         if slot == 0 { self.kv_cache_5l.ptr } else { self.kv_cache_5l_b2.ptr }
     }
 }
@@ -334,16 +334,17 @@ fn enqueue_push_context_from_ptr(
     ctx_pos_ptr: CUdeviceptr,
     num_ctx: i32,
 ) -> Result<(), String> {
-    enqueue_push_context_from_ptr_kv(k, s, df, df.scratch.kv_cache_5l.ptr, src_ptr, ctx_pos_ptr, num_ctx)
+    enqueue_push_context_from_ptr_kv(k, s, df, df.scratch.kv_cache_5l.ptr, src_ptr, ctx_pos_ptr, 0, num_ctx)
 }
 
-fn enqueue_push_context_from_ptr_kv(
+pub fn enqueue_push_context_from_ptr_kv(
     k: &Sm70Kernels,
     s: &CudaStream,
     df: &DFlashRankState,
     kv_ptr: CUdeviceptr,
     src_ptr: CUdeviceptr,
     ctx_pos_ptr: CUdeviceptr,
+    start_pos: i32,
     num_ctx: i32,
 ) -> Result<(), String> {
     if num_ctx <= 0 {
@@ -352,10 +353,17 @@ fn enqueue_push_context_from_ptr_kv(
     let w = &df.weights;
     let sc = &df.scratch;
     // 1. fc: [num_ctx, 10240] -> [num_ctx, 2048]
-    k.linear_f16_m16(
-        s, src_ptr, w.fc_w.ptr, sc.ctx_h.ptr, 0,
-        num_ctx, H_DIM as i32, (5 * H_DIM) as i32, sc.splitk_f32.ptr, 1,
-    )?;
+    if num_ctx <= 16 {
+        k.linear_f16_m16(
+            s, src_ptr, w.fc_w.ptr, sc.ctx_h.ptr, 0,
+            num_ctx, H_DIM as i32, (5 * H_DIM) as i32, 0, 1,
+        )?;
+    } else {
+        k.linear_f16(
+            s, src_ptr, w.fc_w.ptr, sc.ctx_h.ptr, 0,
+            num_ctx, H_DIM as i32, (5 * H_DIM) as i32,
+        )?;
+    }
     // 2. hidden_norm: Standard RMSNorm
     {
         let mut x = sc.ctx_h.ptr; let mut nw = w.hidden_norm_w.ptr; let mut out = sc.ctx_norm.ptr;
@@ -368,21 +376,30 @@ fn enqueue_push_context_from_ptr_kv(
         unsafe { k.rms_norm_f16.launch((num_ctx as u32, 1, 1), (256, 1, 1), 32, s, &mut params)?; }
     }
     // 3. fused_ctx_kv_w: [num_ctx, 2048] -> [num_ctx, 1280]
-    k.linear_f16_m16(
-        s, sc.ctx_norm.ptr, w.fused_ctx_kv_w.ptr, sc.ctx_kv_flat.ptr, 0,
-        num_ctx, 1280, H_DIM as i32, sc.splitk_f32.ptr, 1,
-    )?;
+    if num_ctx <= 16 {
+        k.linear_f16_m16(
+            s, sc.ctx_norm.ptr, w.fused_ctx_kv_w.ptr, sc.ctx_kv_flat.ptr, 0,
+            num_ctx, 1280, H_DIM as i32, 0, 1,
+        )?;
+    } else {
+        k.linear_f16(
+            s, sc.ctx_norm.ptr, w.fused_ctx_kv_w.ptr, sc.ctx_kv_flat.ptr, 0,
+            num_ctx, 1280, H_DIM as i32,
+        )?;
+    }
     // 4. k_norm + NeoX RoPE + store into kv_cache_5l ring
     {
         let mut kvf = sc.ctx_kv_flat.ptr; let mut knw = w.k_norm_w_5l.ptr;
         let mut cpos = ctx_pos_ptr; let mut inf = w.inv_freqs.ptr;
         let mut kvc = kv_ptr; let mut nc = num_ctx;
         let mut wmask = (DF_WINDOW - 1) as i32; let mut eps = DF_EPS;
+        let mut sp = start_pos;
         let mut params = [
             &mut kvf as *mut _ as *mut c_void, &mut knw as *mut _ as *mut c_void,
             &mut cpos as *mut _ as *mut c_void, &mut inf as *mut _ as *mut c_void,
             &mut kvc as *mut _ as *mut c_void, &mut nc as *mut _ as *mut c_void,
             &mut wmask as *mut _ as *mut c_void, &mut eps as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
         ];
         unsafe { k.dflash_ctx_kv_norm_rope_store_f16.launch((num_ctx as u32, DF_NUM_LAYERS as u32, 1), (128, 1, 1), 544, s, &mut params)?; }
     }
@@ -410,10 +427,11 @@ pub fn enqueue_push_context_kv(
 ) -> Result<(), String> {
     let src = df.scratch.aux_tap_buf.ptr + (aux_row_off * 5 * H_DIM * 2) as u64;
     let cpos = df.scratch.ctx_pos.ptr + (pos_off * 4) as u64;
-    enqueue_push_context_from_ptr_kv(k, s, df, kv_ptr, src, cpos, num_ctx)
+    enqueue_push_context_from_ptr_kv(k, s, df, kv_ptr, src, cpos, 0, num_ctx)
 }
 
-/// Push `num_ctx` rows captured in `df.scratch.aux_prefill_buf` starting at `start_pos` into DFlash2 KV cache.
+/// Push `num_ctx` rows captured in `df.scratch.aux_prefill_buf` starting at `start_pos` into DFlash2 KV cache
+/// in ONE batched 4-launch Tensor Core pass (vs 1,024 chunk-8 launches before!).
 /// If `num_ctx > DF_WINDOW`, skips older rows that would immediately be overwritten by the ring buffer.
 pub fn enqueue_push_context_prefill(
     k: &Sm70Kernels,
@@ -437,19 +455,10 @@ pub fn enqueue_push_context_prefill_kv(
         return Ok(());
     }
     let skip = (num_ctx - DF_WINDOW as i32).max(0);
-    let pos_vec: Vec<i32> = (skip..num_ctx).map(|j| start_pos + j).collect();
-    // Sync HtoD upload (<=8 KB) so stack buffer lifetime is 100% safe across async kernel launches!
-    df.scratch.ctx_pos_prefill.copy_from_host(&pos_vec)?;
-    let mut off = skip;
+    let rem = num_ctx - skip;
     let row_bytes = (5 * H_DIM * 2) as u64;
-    while off < num_ctx {
-        let chunk = (num_ctx - off).min(8);
-        let src_ptr = df.scratch.aux_prefill_buf.ptr + (off as u64) * row_bytes;
-        let cpos_ptr = df.scratch.ctx_pos_prefill.ptr + ((off - skip) as u64) * 4;
-        enqueue_push_context_from_ptr_kv(k, s, df, kv_ptr, src_ptr, cpos_ptr, chunk)?;
-        off += chunk;
-    }
-    Ok(())
+    let src_ptr = df.scratch.aux_prefill_buf.ptr + (skip as u64) * row_bytes;
+    enqueue_push_context_from_ptr_kv(k, s, df, kv_ptr, src_ptr, 0, start_pos + skip, rem)
 }
 
 /// Run full 5-layer DFlash2 forward + target LM-head Top-16 + CandidateSelector greedy walk!
@@ -581,7 +590,7 @@ pub fn enqueue_propose_kv(
                 &mut mm as *mut _ as *mut c_void, &mut win as *mut _ as *mut c_void,
                 &mut cs as *mut _ as *mut c_void, &mut inv_s as *mut _ as *mut c_void,
             ];
-            unsafe { k.dflash_sliding_attn_m8_f16.launch((DF_HQ_LOCAL as u32, m as u32, 1), (128, 1, 1), 64, s, &mut params)?; }
+            unsafe { k.dflash_sliding_attn_m8_f16.launch((((DF_HQ_LOCAL as u32) + 3) / 4, m as u32, 1), (128, 1, 1), 0, s, &mut params)?; }
         }
         // o_proj: [m, 1024] -> [m, 2048] + P2P mirror
         seq = seq.wrapping_add(1);
@@ -705,10 +714,10 @@ pub fn enqueue_propose_kv(
         unsafe { k.tp2_merge_topk16_f16.launch((k_steps as u32, 1, 1), (32, 1, 1), 0, s, &mut params)?; }
     }
 
-    // 4. CandidateSelector hidden projection + edge scoring + greedy chain walk
-    k.linear_f16_m16(
-        s, h_slice_ptr, w.sel_hidden_proj_w.ptr, sc.sel_h.ptr, 0,
-        k_steps, DF_SEL_RANK as i32, H_DIM as i32, sc.splitk_f32.ptr, 4,
+    // 4. CandidateSelector hidden projection (1-launch packed M8!) + SMEM-staged edge scoring + greedy chain walk
+    k.linear_f16_k2048_m8_packed(
+        s, h_slice_ptr, w.sel_hidden_proj_packed.ptr, sc.sel_h.ptr, 0,
+        k_steps, DF_SEL_RANK as i32,
     )?;
     {
         let mut hp = sc.sel_h.ptr; let mut ul = sc.cand_vals.ptr;
@@ -723,7 +732,7 @@ pub fn enqueue_propose_kv(
             &mut eo as *mut _ as *mut c_void, &mut bs as *mut _ as *mut c_void,
             &mut st as *mut _ as *mut c_void, &mut vs as *mut _ as *mut c_void,
         ];
-        unsafe { k.dflash_score_edges_f16.launch((k_steps as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
+        unsafe { k.dflash_score_edges_f16.launch((k_steps as u32, 1, 1), (256, 1, 1), 24576, s, &mut params)?; }
     }
     {
         let mut eo = sc.edge_scores.ptr; let mut ci = sc.cand_ids.ptr;
@@ -758,6 +767,15 @@ pub fn enqueue_propose_prof(
     is_causal: i32,
     ev_out: Option<&mut [f32; 10]>,
 ) -> Result<(), String> {
+    if ev_out.is_none() {
+        return enqueue_propose_kv(
+            k, s, df, df.scratch.kv_cache_5l.ptr,
+            embed_w_ptr, lm_head_w_ptr, vocab_start,
+            peer_recv_blk_local, peer_recv_blk_remote,
+            peer_flag_local, peer_flag_remote,
+            seq_counter, 0, m, k_steps, is_causal,
+        );
+    }
     use catrt_cuda::CudaEvent;
     let do_ev = ev_out.is_some();
     let rec_s = |s: &CudaStream| -> Result<Option<CudaEvent>, String> {
@@ -860,7 +878,7 @@ pub fn enqueue_propose_prof(
                 &mut mm as *mut _ as *mut c_void, &mut win as *mut _ as *mut c_void,
                 &mut cs as *mut _ as *mut c_void, &mut inv_s as *mut _ as *mut c_void,
             ];
-            unsafe { k.dflash_sliding_attn_m8_f16.launch((DF_HQ_LOCAL as u32, m as u32, 1), (128, 1, 1), 64, s, &mut params)?; }
+            unsafe { k.dflash_sliding_attn_m8_f16.launch((((DF_HQ_LOCAL as u32) + 3) / 4, m as u32, 1), (128, 1, 1), 0, s, &mut params)?; }
         }
         rec_e(3, e3, s)?;
 
@@ -997,7 +1015,7 @@ pub fn enqueue_propose_prof(
 
     // 9: selector (proj + score_edges + greedy_walk)
     let e9 = rec_s(s)?;
-    k.linear_f16_m16(s, h_slice_ptr, w.sel_hidden_proj_w.ptr, sc.sel_h.ptr, 0, k_steps, DF_SEL_RANK as i32, H_DIM as i32, sc.splitk_f32.ptr, 4)?;
+    k.linear_f16_k2048_m8_packed(s, h_slice_ptr, w.sel_hidden_proj_packed.ptr, sc.sel_h.ptr, 0, k_steps, DF_SEL_RANK as i32)?;
     {
         let mut hp = sc.sel_h.ptr; let mut ul = sc.cand_vals.ptr;
         let mut pc = w.sel_pred_cb.ptr; let mut scb = w.sel_succ_cb.ptr;
@@ -1011,7 +1029,7 @@ pub fn enqueue_propose_prof(
             &mut eo as *mut _ as *mut c_void, &mut bs as *mut _ as *mut c_void,
             &mut st as *mut _ as *mut c_void, &mut vs as *mut _ as *mut c_void,
         ];
-        unsafe { k.dflash_score_edges_f16.launch((k_steps as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?; }
+        unsafe { k.dflash_score_edges_f16.launch((k_steps as u32, 1, 1), (256, 1, 1), 24576, s, &mut params)?; }
     }
     {
         let mut eo = sc.edge_scores.ptr; let mut ci = sc.cand_ids.ptr;

@@ -73,8 +73,12 @@ impl SafetensorFile {
         if mmap.len() < 8 {
             return Err(format!("{} too short", path.display()));
         }
-        let header_len = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
-        let data_offset = 8 + header_len;
+        let header_len_u64 = u64::from_le_bytes(mmap[0..8].try_into().unwrap());
+        let header_len = usize::try_from(header_len_u64)
+            .map_err(|_| format!("{} header len overflow {}", path.display(), header_len_u64))?;
+        let data_offset = 8usize
+            .checked_add(header_len)
+            .ok_or_else(|| format!("{} header offset overflow {}", path.display(), header_len))?;
         if data_offset > mmap.len() {
             return Err(format!("{} invalid header len {}", path.display(), header_len));
         }
@@ -88,13 +92,43 @@ impl SafetensorFile {
             }
             let entry: RawTensorEntry = serde_json::from_value(v.clone())
                 .map_err(|e| format!("parse entry {k} in {}: {e}", path.display()))?;
+            let dtype = DType::from_str(&entry.dtype)?;
+            let data_start = entry.data_offsets[0];
+            let data_end = entry.data_offsets[1];
+            if data_start > data_end {
+                return Err(format!("tensor {k} in {} has inverted offsets [{data_start}, {data_end}]", path.display()));
+            }
+            let abs_end = data_offset
+                .checked_add(data_end)
+                .ok_or_else(|| format!("tensor {k} in {} offset overflow", path.display()))?;
+            if abs_end > mmap.len() {
+                return Err(format!(
+                    "tensor {k} in {} truncated (end {abs_end} > file len {})",
+                    path.display(),
+                    mmap.len()
+                ));
+            }
+            let expected_bytes = entry
+                .shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .and_then(|elems| elems.checked_mul(dtype.elem_bytes()))
+                .ok_or_else(|| format!("tensor {k} in {} shape byte overflow", path.display()))?;
+            if expected_bytes != data_end - data_start {
+                return Err(format!(
+                    "tensor {k} in {} byte mismatch: shape={:?} ({expected_bytes} B) vs span {} B",
+                    path.display(),
+                    entry.shape,
+                    data_end - data_start
+                ));
+            }
             tensors.insert(
                 k.clone(),
                 TensorMeta {
-                    dtype: DType::from_str(&entry.dtype)?,
+                    dtype,
                     shape: entry.shape,
-                    data_start: entry.data_offsets[0],
-                    data_end: entry.data_offsets[1],
+                    data_start,
+                    data_end,
                 },
             );
         }
@@ -103,9 +137,19 @@ impl SafetensorFile {
 
     pub fn bytes(&self, name: &str) -> Result<(&TensorMeta, &[u8]), String> {
         let m = self.tensors.get(name).ok_or_else(|| format!("tensor {name} not in {}", self.path.display()))?;
-        let s = self.data_offset + m.data_start;
-        let e = self.data_offset + m.data_end;
-        Ok((m, &self.mmap[s..e]))
+        let s = self
+            .data_offset
+            .checked_add(m.data_start)
+            .ok_or_else(|| format!("tensor {name} start overflow in {}", self.path.display()))?;
+        let e = self
+            .data_offset
+            .checked_add(m.data_end)
+            .ok_or_else(|| format!("tensor {name} end overflow in {}", self.path.display()))?;
+        let slice = self
+            .mmap
+            .get(s..e)
+            .ok_or_else(|| format!("tensor {name} out of bounds [{s}..{e}] in {}", self.path.display()))?;
+        Ok((m, slice))
     }
 }
 
@@ -244,7 +288,6 @@ pub fn f32_to_f16(val: f32) -> u16 {
     if rem > 0x1000 || (rem == 0x1000 && (f16_mant & 1) != 0) {
         f16_mant += 1;
         if f16_mant == 0x400 {
-            f16_mant = 0;
             let e = f16_exp + 1;
             if e >= 31 {
                 return sign | 0x7C00;
@@ -299,32 +342,6 @@ pub fn bf16_bytes_to_f16_vec(raw: &[u8]) -> Vec<u16> {
         for (i, d) in dst.iter_mut().enumerate() {
             let b = u16::from_le_bytes([raw[base + 2 * i], raw[base + 2 * i + 1]]);
             *d = bf16_to_f16(b);
-        }
-    });
-    out
-}
-
-/// Pack FP16 weight [N, K] (K multiple of 16) into M8-packed layout [N/32, K/16, 2, 32, 8]
-/// for coalesced 128-bit LDG.E.128 per lane across 32 threads in a warp (for M<=8 GEMV/HC!).
-/// Wait: for row-major [N, K], 32 lanes read 32 adjacent N rows at the same K-chunk of 8 FP16 (16B):
-/// layout: [N/32, K/8, 32, 8] so each warp instruction loads 32 * 16B = 512B perfectly coalesced!
-pub fn pack_fp16_warp_n32_k8(w: &[u16], n: usize, k: usize) -> Vec<u16> {
-    assert_eq!(w.len(), n * k);
-    assert_eq!(n % 32, 0);
-    assert_eq!(k % 8, 0);
-    let n_blocks = n / 32;
-    let k_chunks = k / 8;
-    let mut out = vec![0u16; n * k];
-    out.par_chunks_mut(k_chunks * 32 * 8).enumerate().for_each(|(nb, dst)| {
-        let n0 = nb * 32;
-        for kc in 0..k_chunks {
-            let k0 = kc * 8;
-            let dst_base = kc * 256;
-            for lane in 0..32 {
-                let src_base = (n0 + lane) * k + k0;
-                dst[dst_base + lane * 8..dst_base + lane * 8 + 8]
-                    .copy_from_slice(&w[src_base..src_base + 8]);
-            }
         }
     });
     out

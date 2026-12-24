@@ -4,7 +4,7 @@
 
 use crate::sm70_intrinsics::*;
 
-/// Reduce sum of squares across 256 threads (8 warps) using SMEM[8] f32.
+/// Reduce sum of squares across 256 threads (8 warps) using `SMEM[8]` f32.
 #[inline(always)]
 unsafe fn reduce_invrms_1024(
     v0: f32,
@@ -33,25 +33,28 @@ unsafe fn reduce_invrms_1024(
     rsqrt_f32(tot * (1.0f32 / 1024.0f32) + eps)
 }
 
-/// Fused embedding lookup `[vocab, 1024]` + optional GemmaRMSNorm (`scale = 1 + w`).
-/// Grid: (T, 1, 1), Block: (256, 1, 1).
+/// Bounds-checked 128-bit embedding lookup `[vocab, 1024]` f16.
+/// Grid: (T, 1, 1), Block: (128, 1, 1) (any block >= 128 safe).
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q35_embed_lookup_f16(
     token_ids: *const i32,
     tok_emb: *const u32, // [vocab, 512] u32 (= [vocab, 1024] f16)
     out: *mut u32,       // [T, 512] u32
     t_len: i32,
+    vocab_size: i32,
 ) {
     let row = ctaid_x() as i32;
-    if row >= t_len {
+    let tid = tid_x() as usize;
+    if row >= t_len || tid >= 128 {
         return;
     }
-    let tid = tid_x() as usize;
-    let tok = *token_ids.add(row as usize) as usize;
-    let src = tok_emb.add(tok * 512 + tid * 2);
-    let dst = out.add((row as usize) * 512 + tid * 2);
-    *dst = *src;
-    *dst.add(1) = *src.add(1);
+    let raw_tok = *token_ids.add(row as usize);
+    let vals = if raw_tok >= 0 && raw_tok < vocab_size {
+        ldg_u4(tok_emb.add((raw_tok as usize) * 512 + tid * 4))
+    } else {
+        [0u32; 4]
+    };
+    stg_u4(out.add((row as usize) * 512 + tid * 4), vals);
 }
 
 /// Fused residual add (in-place on `h_io` if `delta` non-null) + GemmaRMSNorm (`1 + w`, H=1024) -> `norm_out`.
@@ -71,25 +74,37 @@ pub unsafe extern "ptx-kernel" fn q35_residual_gemma_rmsnorm_f16(
     }
     let tid = tid_x() as usize;
     let off = (row as usize) * 512 + tid * 2;
-    let (mut v0, mut v1) = cvt_f16x2_to_f32x2(*h_io.add(off));
-    let (mut v2, mut v3) = cvt_f16x2_to_f32x2(*h_io.add(off + 1));
+    let hv = ldg_u2(h_io.add(off));
+    let (mut v0, mut v1) = cvt_f16x2_to_f32x2(hv[0]);
+    let (mut v2, mut v3) = cvt_f16x2_to_f32x2(hv[1]);
     if !delta.is_null() {
-        let (d0, d1) = cvt_f16x2_to_f32x2(*delta.add(off));
-        let (d2, d3) = cvt_f16x2_to_f32x2(*delta.add(off + 1));
+        let dv = ldg_u2(delta.add(off));
+        let (d0, d1) = cvt_f16x2_to_f32x2(dv[0]);
+        let (d2, d3) = cvt_f16x2_to_f32x2(dv[1]);
         v0 += d0;
         v1 += d1;
         v2 += d2;
         v3 += d3;
-        *h_io.add(off) = cvt_f32x2_to_f16x2(v0, v1);
-        *h_io.add(off + 1) = cvt_f32x2_to_f16x2(v2, v3);
+        let nh0 = cvt_f32x2_to_f16x2(v0, v1);
+        let nh1 = cvt_f32x2_to_f16x2(v2, v3);
+        stg_u2(h_io.add(off), [nh0, nh1]);
+        // Re-convert from rounded FP16 residual for bit-exact parity with PyTorch/FP16 residual stream
+        let (r0, r1) = cvt_f16x2_to_f32x2(nh0);
+        let (r2, r3) = cvt_f16x2_to_f32x2(nh1);
+        v0 = r0; v1 = r1; v2 = r2; v3 = r3;
     }
     let s_red = dyn_smem_ptr() as *mut f32;
     let inv = reduce_invrms_1024(v0, v1, v2, v3, tid, s_red, eps);
-    let (w0, w1) = cvt_f16x2_to_f32x2(*norm_w.add(tid * 2));
-    let (w2, w3) = cvt_f16x2_to_f32x2(*norm_w.add(tid * 2 + 1));
-    *norm_out.add(off) = cvt_f32x2_to_f16x2(v0 * inv * (1.0f32 + w0), v1 * inv * (1.0f32 + w1));
-    *norm_out.add(off + 1) =
-        cvt_f32x2_to_f16x2(v2 * inv * (1.0f32 + w2), v3 * inv * (1.0f32 + w3));
+    let wv = ldg_u2(norm_w.add(tid * 2));
+    let (w0, w1) = cvt_f16x2_to_f32x2(wv[0]);
+    let (w2, w3) = cvt_f16x2_to_f32x2(wv[1]);
+    stg_u2(
+        norm_out.add(off),
+        [
+            cvt_f32x2_to_f16x2(v0 * inv * (1.0f32 + w0), v1 * inv * (1.0f32 + w1)),
+            cvt_f32x2_to_f16x2(v2 * inv * (1.0f32 + w2), v3 * inv * (1.0f32 + w3)),
+        ],
+    );
 }
 
 /// GDN output RMSNormGated with **SiLU** gate (`y * rsqrt(ms + eps) * w * silu(z)`).
@@ -108,6 +123,9 @@ pub unsafe extern "ptx-kernel" fn q35_gdn_chunk_silu_rmsnorm_f16(
 ) {
     let hv = ctaid_x() as usize;
     let tok = ctaid_y() as usize;
+    if tok >= (t_len as usize) || hv >= (hv_local as usize) {
+        return;
+    }
     let d = tid_x() as usize;
     let warp = d >> 5;
     let lane = d & 31;
@@ -127,10 +145,9 @@ pub unsafe extern "ptx-kernel" fn q35_gdn_chunk_silu_rmsnorm_f16(
         cvt_f32_to_f16(yv * inv * wv * fast_silu(zv));
 }
 
-/// De-interleave `qkv [T, 5120]` (`q_gate[4096]` interleaved `[Q_h(256), gate_h(256)]`, `k[512]`, `v[512]`),
-/// apply GemmaRMSNorm (+1) on Q & K, apply partial NeoX RoPE (rotary_dim=64) to dims 0..64,
+/// De-interleave `qkv [T, 5120]`, apply GemmaRMSNorm (+1) on Q & K, apply partial NeoX RoPE (`rotary_dim=64`),
 /// and write `q_out [T, 8, 256]`, `gate_out [T, 8, 256]`, `k_cache [kv_len, 2, 256]`, `v_cache [kv_len, 2, 256]`.
-/// Grid: (T, 10, 1) where `by = 0..7` -> Q+gate head, `by = 8..9` -> K+V head. Block: (256, 1, 1), smem: 32 bytes.
+/// Grid: (T, 10, 1) where `by = 0..7` -> Q+gate head, `by = 8..9` -> K+V head. Block: (256, 1, 1), smem: 1056 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q35_qk_norm_partial_rope_f16(
     qkv: *const u16,       // [T, 5120] f16
@@ -154,11 +171,10 @@ pub unsafe extern "ptx-kernel" fn q35_qk_norm_partial_rope_f16(
     let warp = d >> 5;
     let lane = d & 31;
     let s_red = dyn_smem_ptr() as *mut f32;
-    let s_norm = s_red.add(8); // wait: allocate 8*4 + 256*4 = 1056 B!
+    let s_norm = s_red.add(8);
     let tu = tok as usize;
 
     if h < 8 {
-        // Q + gate interleaved: q_h at +h*512, gate_h at +h*512+256
         let src = qkv.add(tu * 5120 + h * 512);
         let qv = cvt_f16_to_f32(*src.add(d));
         let gv = *src.add(256 + d);
@@ -191,7 +207,6 @@ pub unsafe extern "ptx-kernel" fn q35_qk_norm_partial_rope_f16(
         };
         *q_out.add(tu * 2048 + h * 256 + d) = cvt_f32_to_f16(out_v);
     } else {
-        // K (4096 + kh*256), V (4608 + kh*256)
         let kh = h - 8;
         let k_pos = (start_pos + tok) as usize;
         let src_k = qkv.add(tu * 5120 + 4096 + kh * 256);
@@ -228,9 +243,7 @@ pub unsafe extern "ptx-kernel" fn q35_qk_norm_partial_rope_f16(
     }
 }
 
-/// Causal GQA FlashAttention with fused sigmoid output gate (`Hq=8, Hkv=2, D=256, scale=0.0625`).
-/// 4 warps/CTA = 4 query rows/CTA; each warp loads `D=256` = 32 lanes x 8 elems (4 u32).
-/// Streams `K, V` tiles of `BK=16` tokens into SMEM (`s_k[16][256] + s_v[16][256]` = 16 KB).
+/// Causal GQA FlashAttention for short sequences (`t_len <= 16`) with fused sigmoid output gate (`Hq=8, Hkv=2, D=256`).
 /// Grid: (ceil(t_len / 4), 8, 1), Block: (128, 1, 1), smem: 16384 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_f16(
@@ -242,6 +255,9 @@ pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_f16(
     t_len: i32,
     start_pos: i32,
 ) {
+    if t_len <= 0 || start_pos < 0 {
+        return;
+    }
     let q_tile = ctaid_x() as usize;
     let q_head = ctaid_y() as usize; // 0..7
     let kv_head = q_head >> 2;       // 0..1
@@ -249,8 +265,9 @@ pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_f16(
     let warp = tid >> 5;             // 0..3
     let lane = tid & 31;             // 0..31
 
+    let tu = t_len as usize;
     let q_rel = q_tile * 4 + warp;
-    let valid_q = q_rel < (t_len as usize);
+    let valid_q = q_rel < tu;
     let q_abs = (start_pos as usize) + q_rel;
 
     let mut q = [0.0f32; 8];
@@ -266,7 +283,7 @@ pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_f16(
         ];
     }
 
-    let q_max_abs = (start_pos as usize) + if q_tile * 4 + 3 < (t_len as usize) { q_tile * 4 + 3 } else { (t_len as usize) - 1 };
+    let q_max_abs = (start_pos as usize) + if q_tile * 4 + 3 < tu { q_tile * 4 + 3 } else { tu - 1 };
     let k_total = q_max_abs + 1;
 
     let s_k = dyn_smem_ptr() as *mut u32; // [16, 128] u32 = 8192 B
@@ -276,8 +293,7 @@ pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_f16(
     let mut l_run = 0.0f32;
     let mut o = [0.0f32; 8];
 
-    // Cooperative load: 128 threads x 4 u32 = 16 rows * 128 u32 = 2048 u32 -> 4 iterations per thread!
-    let load_row = tid >> 5;  // 0..3
+    let load_row = tid >> 5;
     let load_col4 = (tid & 31) * 4;
 
     let mut k0 = 0usize;
@@ -368,8 +384,9 @@ pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_f16(
     }
 }
 
-/// Dense SwiGLU on `[T, 7168]` f16 (`[gate(3584), up(3584)]`) -> `[T, 3584]` f16.
-/// Grid: (T, 14, 1), Block: (256, 1, 1).
+/// Vectorized 128-bit Dense SwiGLU on `[T, 7168]` f16 (`[gate(3584), up(3584)]`) -> `[T, 3584]` f16.
+/// `3584 / 8 = 448 = 2 * 224` (7x fewer CTAs, 8x wider 128-bit memory transactions!).
+/// Grid: (T, 2, 1), Block: (224, 1, 1).
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q35_swiglu_f16(
     gu: *const u16,
@@ -377,86 +394,127 @@ pub unsafe extern "ptx-kernel" fn q35_swiglu_f16(
     t_len: i32,
 ) {
     let row = ctaid_x() as i32;
-    let col = (ctaid_y() * 256 + tid_x()) as usize;
-    if row >= t_len || col >= 3584 {
+    let col8 = ((ctaid_y() * 224 + tid_x()) as usize) * 8;
+    if row >= t_len || col8 >= 3584 {
         return;
     }
     let ru = row as usize;
-    let g = cvt_f16_to_f32(*gu.add(ru * 7168 + col));
-    let u = cvt_f16_to_f32(*gu.add(ru * 7168 + 3584 + col));
-    *out.add(ru * 3584 + col) = cvt_f32_to_f16(fast_silu(g) * u);
+    let gv = ldg_u4(gu.add(ru * 7168 + col8) as *const u32);
+    let uv = ldg_u4(gu.add(ru * 7168 + 3584 + col8) as *const u32);
+    let (g0, g1) = cvt_f16x2_to_f32x2(gv[0]);
+    let (g2, g3) = cvt_f16x2_to_f32x2(gv[1]);
+    let (g4, g5) = cvt_f16x2_to_f32x2(gv[2]);
+    let (g6, g7) = cvt_f16x2_to_f32x2(gv[3]);
+    let (u0, u1) = cvt_f16x2_to_f32x2(uv[0]);
+    let (u2, u3) = cvt_f16x2_to_f32x2(uv[1]);
+    let (u4, u5) = cvt_f16x2_to_f32x2(uv[2]);
+    let (u6, u7) = cvt_f16x2_to_f32x2(uv[3]);
+    let packed = [
+        cvt_f32x2_to_f16x2(fast_silu(g0) * u0, fast_silu(g1) * u1),
+        cvt_f32x2_to_f16x2(fast_silu(g2) * u2, fast_silu(g3) * u3),
+        cvt_f32x2_to_f16x2(fast_silu(g4) * u4, fast_silu(g5) * u5),
+        cvt_f32x2_to_f16x2(fast_silu(g6) * u6, fast_silu(g7) * u7),
+    ];
+    stg_u4(out.add(ru * 3584 + col8) as *mut u32, packed);
 }
 
-/// Gather question slot rows (`slot_pos[0..num_q]`), apply final GemmaRMSNorm (+1, H=1024),
-/// and write `[num_q, 1024]` f16 to `out`.
+/// Gather question slot rows (`slot_pos[0..num_q]`), optionally fuse final-layer `delta` residual add,
+/// apply final GemmaRMSNorm (`+1, H=1024`), and write `[num_q, 1024]` f16 to `out`.
+/// Eliminates the redundant full-chunk `res_gemma_norm` pass on the final chunk!
 /// Grid: (num_q, 1, 1), Block: (256, 1, 1), smem: 32 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q35_gather_gemma_rmsnorm_f16(
     hidden: *const u32,    // [T, 512] u32
+    delta: *const u32,     // [T, 512] u32 (optional final-layer MLP residual, or null)
     slot_pos: *const i32,  // [num_q] local indices into chunk
     norm_w: *const u32,    // [512] u32
     out: *mut u32,         // [num_q, 512] u32
     num_q: i32,
+    t_len: i32,
     eps: f32,
 ) {
     let qi = ctaid_x() as i32;
     if qi >= num_q {
         return;
     }
+    let raw_row = *slot_pos.add(qi as usize);
+    if raw_row < 0 || raw_row >= t_len {
+        return;
+    }
     let tid = tid_x() as usize;
-    let src_row = *slot_pos.add(qi as usize) as usize;
-    let src_off = src_row * 512 + tid * 2;
-    let (v0, v1) = cvt_f16x2_to_f32x2(*hidden.add(src_off));
-    let (v2, v3) = cvt_f16x2_to_f32x2(*hidden.add(src_off + 1));
+    let src_off = (raw_row as usize) * 512 + tid * 2;
+    let hv = ldg_u2(hidden.add(src_off));
+    let (mut v0, mut v1) = cvt_f16x2_to_f32x2(hv[0]);
+    let (mut v2, mut v3) = cvt_f16x2_to_f32x2(hv[1]);
+    if !delta.is_null() {
+        let dv = ldg_u2(delta.add(src_off));
+        let (d0, d1) = cvt_f16x2_to_f32x2(dv[0]);
+        let (d2, d3) = cvt_f16x2_to_f32x2(dv[1]);
+        let nh0 = cvt_f32x2_to_f16x2(v0 + d0, v1 + d1);
+        let nh1 = cvt_f32x2_to_f16x2(v2 + d2, v3 + d3);
+        let (r0, r1) = cvt_f16x2_to_f32x2(nh0);
+        let (r2, r3) = cvt_f16x2_to_f32x2(nh1);
+        v0 = r0; v1 = r1; v2 = r2; v3 = r3;
+    }
     let s_red = dyn_smem_ptr() as *mut f32;
     let inv = reduce_invrms_1024(v0, v1, v2, v3, tid, s_red, eps);
-    let (w0, w1) = cvt_f16x2_to_f32x2(*norm_w.add(tid * 2));
-    let (w2, w3) = cvt_f16x2_to_f32x2(*norm_w.add(tid * 2 + 1));
+    let wv = ldg_u2(norm_w.add(tid * 2));
+    let (w0, w1) = cvt_f16x2_to_f32x2(wv[0]);
+    let (w2, w3) = cvt_f16x2_to_f32x2(wv[1]);
     let dst_off = (qi as usize) * 512 + tid * 2;
-    *out.add(dst_off) = cvt_f32x2_to_f16x2(v0 * inv * (1.0f32 + w0), v1 * inv * (1.0f32 + w1));
-    *out.add(dst_off + 1) = cvt_f32x2_to_f16x2(v2 * inv * (1.0f32 + w2), v3 * inv * (1.0f32 + w3));
+    stg_u2(
+        out.add(dst_off),
+        [
+            cvt_f32x2_to_f16x2(v0 * inv * (1.0f32 + w0), v1 * inv * (1.0f32 + w1)),
+            cvt_f32x2_to_f16x2(v2 * inv * (1.0f32 + w2), v3 * inv * (1.0f32 + w3)),
+        ],
+    );
 }
 
-/// Exact FP32 classifier dot product: `[num_q, 1024] f16 x [num_cls, 1024]^T f16 -> [num_q, num_cls] f32`.
-/// Grid: (num_cls, num_q, 1), Block: (256, 1, 1), smem: 32 bytes.
+/// 1-warp-per-class exact FP32 classifier dot product: `[num_q, 1024] f16 x [num_cls, 1024]^T f16 -> [num_q, num_cls] f32`.
+/// 8 warps = 8 classes/CTA, 128-bit `ldg_u4`/`ldcs_u4` loads, zero `bar_sync()`, zero SMEM!
+/// Grid: ((num_cls + 7) / 8, num_q, 1), Block: (256, 1, 1), smem: 0 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q35_classify_f32(
-    slot_h: *const u32, // [num_q, 512] u32
+    slot_h: *const u32, // [num_q, 512] u32 (= 1024 f16)
     cls_w: *const u32,  // [num_cls, 512] u32
     logits: *mut f32,   // [num_q, num_cls] f32
     num_q: i32,
     num_cls: i32,
 ) {
-    let c = ctaid_x() as i32;
-    let q = ctaid_y() as i32;
-    if c >= num_cls || q >= num_q {
-        return;
-    }
     let tid = tid_x() as usize;
     let warp = tid >> 5;
     let lane = tid & 31;
-    let hp = slot_h.add((q as usize) * 512 + tid * 2);
-    let wp = cls_w.add((c as usize) * 512 + tid * 2);
-    let (h0, h1) = cvt_f16x2_to_f32x2(*hp);
-    let (h2, h3) = cvt_f16x2_to_f32x2(*hp.add(1));
-    let (w0, w1) = cvt_f16x2_to_f32x2(*wp);
-    let (w2, w3) = cvt_f16x2_to_f32x2(*wp.add(1));
-    let s = warp_reduce_sum(h0 * w0 + h1 * w1 + h2 * w2 + h3 * w3);
-    let s_red = dyn_smem_ptr() as *mut f32;
-    if lane == 0 {
-        *s_red.add(warp) = s;
+    let c = (ctaid_x() as usize) * 8 + warp;
+    let q = ctaid_y() as i32;
+    if q >= num_q || (c as i32) >= num_cls {
+        return;
     }
-    bar_sync();
-    if tid == 0 {
-        let tot = *s_red + *s_red.add(1) + *s_red.add(2) + *s_red.add(3)
-            + *s_red.add(4) + *s_red.add(5) + *s_red.add(6) + *s_red.add(7);
-        *logits.add((q as usize) * (num_cls as usize) + (c as usize)) = tot;
+    let h_base = slot_h.add((q as usize) * 512);
+    let w_base = cls_w.add(c * 512);
+
+    let mut acc = 0.0f32;
+    let mut it = 0usize;
+    while it < 4 {
+        let off = it * 128 + lane * 4;
+        let hv = ldg_u4(h_base.add(off));
+        let wv = ldcs_u4(w_base.add(off));
+        acc = dot2_f16x2_f32(hv[0], wv[0], acc);
+        acc = dot2_f16x2_f32(hv[1], wv[1], acc);
+        acc = dot2_f16x2_f32(hv[2], wv[2], acc);
+        acc = dot2_f16x2_f32(hv[3], wv[3], acc);
+        it += 1;
+    }
+    let tot = warp_reduce_sum(acc);
+    if lane == 0 {
+        *logits.add((q as usize) * (num_cls as usize) + c) = tot;
     }
 }
 
 /// Pure-Rust Volta SM70 HMMA.884 Gated Causal FlashAttention for Qwen3.5-0.8B (`D=256, Hq=8, Hkv=2, BM=16, BN=32`).
-/// 4 warps = 128 threads, 1 head per CTA, direct FP16 `ldg_u4` KV loads (no FP8), exact `sigmoid(gate)` output!
-/// Grid: (ceil(t_len / 16), 8, 1), Block: (128, 1, 1), smem: 27840 bytes.
+/// Padded `528`-byte Q/KV stride + `80`-byte P stride (0 bank conflicts) + all 4 warps active in `Q@K^T` (2x Tensor Core utilization!).
+/// `28,864 B` SMEM <= 32 KiB -> preserves 3 CTAs/SM occupancy in 96 KiB SMEM!
+/// Grid: (ceil(t_len / 16), 8, 1), Block: (128, 1, 1), smem: 28864 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_hmma_f16(
     q_in: *const u16,    // [t_len, 8, 256] f16
@@ -468,7 +526,7 @@ pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_hmma_f16(
     start_pos: i32,
 ) {
     let qi0 = (ctaid_x() * 16) as i32;
-    if qi0 >= t_len { return; }
+    if qi0 >= t_len || t_len <= 0 { return; }
     let h = ctaid_y() as usize; // 0..7
     let kvh = h >> 2;           // 0..1
     let tid = tid_x();
@@ -476,22 +534,25 @@ pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_hmma_f16(
     let lane = tid & 31;
     let q_scale = 0.0625f32;    // 1 / sqrt(256)
 
-    // SMEM layout (27840 B <= 32 KiB -> 3 CTAs/SM in 96 KiB SMEM!):
-    //   s_q[16][256]  f16 =  8192 B @ 0
-    //   s_kv[32][256] f16 = 16384 B @ 8192
-    //   s_s[16][32]   f32 =  2048 B @ 24576
-    //   s_p[16][32]   f16 =  1024 B @ 26624
-    //   s_m[16]       f32 =    64 B @ 27648
-    //   s_l[16]       f32 =    64 B @ 27712
-    //   s_alpha[16]   f32 =    64 B @ 27776
+    const QKV_STRIDE_B: u32 = 528; // 264 f16 (256 + 8 pad)
+    const P_STRIDE_B: u32 = 80;    // 40 f16 (32 + 8 pad)
+
+    // SMEM layout (28,864 B <= 32 KiB -> 3 CTAs/SM in 96 KiB SMEM!):
+    //   s_q[16][264]  f16 =  8448 B @ 0
+    //   s_kv[32][264] f16 = 16896 B @ 8448
+    //   s_s[16][32]   f32 =  2048 B @ 25344
+    //   s_p[16][40]   f16 =  1280 B @ 27392
+    //   s_m[16]       f32 =    64 B @ 28672
+    //   s_l[16]       f32 =    64 B @ 28736
+    //   s_alpha[16]   f32 =    64 B @ 28800
     let sb = smem_base_u32();
     let s_q = sb;
-    let s_kv = sb + 8192;
-    let s_s = sb + 24576;
-    let s_p = sb + 26624;
-    let s_m = sb + 27648;
-    let s_l = sb + 27712;
-    let s_alpha = sb + 27776;
+    let s_kv = sb + 8448;
+    let s_s = sb + 25344;
+    let s_p = sb + 27392;
+    let s_m = sb + 28672;
+    let s_l = sb + 28736;
+    let s_alpha = sb + 28800;
 
     if tid < 16 {
         sts_f32(s_m + tid * 4, -1.0e30);
@@ -499,19 +560,18 @@ pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_hmma_f16(
         sts_f32(s_alpha + tid * 4, 1.0);
     }
 
-    // Load s_q[16][256] (128 threads x 4 u4 = 512 u4)
     let mut iq = 0u32;
     while iq < 4 {
         let idx = tid + iq * 128;
-        let r = (idx >> 5) as i32;
-        let c8 = ((idx & 31) * 8) as usize;
-        let qi = qi0 + r;
+        let r = idx >> 5;
+        let c8 = idx & 31;
+        let qi = qi0 + (r as i32);
         let qv = if qi < t_len {
-            ldg_u4(q_in.add(((qi as usize) * 8 + h) * 256 + c8) as *const u32)
+            ldg_u4(q_in.add(((qi as usize) * 8 + h) * 256 + ((c8 * 8) as usize)) as *const u32)
         } else {
             [0u32; 4]
         };
-        sts_u4(s_q + idx * 16, qv);
+        sts_u4(s_q + r * QKV_STRIDE_B + c8 * 16, qv);
         iq += 1;
     }
     bar_sync();
@@ -535,31 +595,31 @@ pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_hmma_f16(
 
     let mut kv_b = 0i32;
     while kv_b <= max_p {
-        // Load K[32][256] f16 (128 threads x 8 u4 = 1024 u4)
         let mut ik = 0u32;
         while ik < 8 {
             let idx = tid + ik * 128;
             let kr = idx >> 5;
-            let kd = ((idx & 31) * 8) as usize;
+            let kc8 = idx & 31;
             let kp = kv_b + (kr as i32);
             let kv = if kp <= max_p {
-                ldg_u4(k_cache.add(((kp as usize) * 2 + kvh) * 256 + kd) as *const u32)
+                ldg_u4(k_cache.add(((kp as usize) * 2 + kvh) * 256 + ((kc8 * 8) as usize)) as *const u32)
             } else {
                 [0u32; 4]
             };
-            sts_u4(s_kv + idx * 16, kv);
+            sts_u4(s_kv + kr * QKV_STRIDE_B + kc8 * 16, kv);
             ik += 1;
         }
         bar_sync();
 
-        // Q@K^T: 2 warps compute 16x16 each (hw=0 -> n=0..16, hw=1 -> n=16..32)
-        if hw < 2 {
-            let n0 = hw * 16;
-            let a_rb = s_q + a_frag_row * 512;
-            let b_rb = s_kv + (n0 + b_frag_row) * 512;
+        // Q@K^T: ALL 4 warps active! (hw & 1 -> N half 0/16, hw >> 1 -> K half 0..256B / 256..512B)
+        {
+            let n0 = (hw & 1) * 16;
+            let k_half_b = (hw >> 1) * 256;
+            let a_rb = s_q + a_frag_row * QKV_STRIDE_B + k_half_b;
+            let b_rb = s_kv + (n0 + b_frag_row) * QKV_STRIDE_B + k_half_b;
             let mut s_acc = [0.0f32; 8];
             let mut kk_b = 0u32;
-            while kk_b < 512 {
+            while kk_b < 256 {
                 let av = lds_u4(a_rb + kk_b);
                 let bv = lds_u4(b_rb + kk_b);
                 s_acc = mma_m8n8k4_row_col_f32(av[0], av[1], bv[0], bv[1], s_acc);
@@ -568,18 +628,37 @@ pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_hmma_f16(
             }
             let r0 = qp_m + r_off; let r1 = r0 + 2;
             let c0 = n0 + qp_n + c_off;
-            sts_f32(s_s + (r0 * 32 + c0) * 4, s_acc[0] * q_scale);
-            sts_f32(s_s + (r0 * 32 + c0 + 1) * 4, s_acc[1] * q_scale);
-            sts_f32(s_s + (r0 * 32 + c0 + 4) * 4, s_acc[4] * q_scale);
-            sts_f32(s_s + (r0 * 32 + c0 + 5) * 4, s_acc[5] * q_scale);
-            sts_f32(s_s + (r1 * 32 + c0) * 4, s_acc[2] * q_scale);
-            sts_f32(s_s + (r1 * 32 + c0 + 1) * 4, s_acc[3] * q_scale);
-            sts_f32(s_s + (r1 * 32 + c0 + 4) * 4, s_acc[6] * q_scale);
-            sts_f32(s_s + (r1 * 32 + c0 + 5) * 4, s_acc[7] * q_scale);
+            if hw < 2 {
+                sts_f32(s_s + (r0 * 32 + c0) * 4, s_acc[0]);
+                sts_f32(s_s + (r0 * 32 + c0 + 1) * 4, s_acc[1]);
+                sts_f32(s_s + (r0 * 32 + c0 + 4) * 4, s_acc[4]);
+                sts_f32(s_s + (r0 * 32 + c0 + 5) * 4, s_acc[5]);
+                sts_f32(s_s + (r1 * 32 + c0) * 4, s_acc[2]);
+                sts_f32(s_s + (r1 * 32 + c0 + 1) * 4, s_acc[3]);
+                sts_f32(s_s + (r1 * 32 + c0 + 4) * 4, s_acc[6]);
+                sts_f32(s_s + (r1 * 32 + c0 + 5) * 4, s_acc[7]);
+            }
+            bar_sync();
+            if hw >= 2 {
+                macro_rules! add_scale {
+                    ($off:expr, $val:expr) => {{
+                        let addr = s_s + ($off) * 4;
+                        sts_f32(addr, (lds_f32(addr) + $val) * q_scale);
+                    }};
+                }
+                add_scale!(r0 * 32 + c0, s_acc[0]);
+                add_scale!(r0 * 32 + c0 + 1, s_acc[1]);
+                add_scale!(r0 * 32 + c0 + 4, s_acc[4]);
+                add_scale!(r0 * 32 + c0 + 5, s_acc[5]);
+                add_scale!(r1 * 32 + c0, s_acc[2]);
+                add_scale!(r1 * 32 + c0 + 1, s_acc[3]);
+                add_scale!(r1 * 32 + c0 + 4, s_acc[6]);
+                add_scale!(r1 * 32 + c0 + 5, s_acc[7]);
+            }
         }
         bar_sync();
 
-        // Online causal softmax (4 warps x 4 rows = 16 rows!)
+        // Online causal softmax (4 warps x 4 rows = 16 rows, paired 32-bit `s_p` store)
         {
             let mut rr = 0u32;
             while rr < 4 {
@@ -594,7 +673,10 @@ pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_hmma_f16(
                 let alpha = fast_exp(old_m - new_m);
                 let pr = if pos_r >= 0 && kp <= pos_r { fast_exp(sc - new_m) } else { 0.0 };
                 let l_sum = warp_reduce_sum(pr);
-                sts_u16(s_p + (row * 32 + lane) * 2, cvt_f32_to_f16(pr));
+                let pr_peer = shfl_bfly_f32(pr, 1);
+                if (lane & 1) == 0 {
+                    sts_u32(s_p + row * P_STRIDE_B + lane * 2, cvt_f32x2_to_f16x2(pr, pr_peer));
+                }
                 if lane == 0 {
                     sts_f32(s_m + row * 4, new_m);
                     sts_f32(s_l + row * 4, lds_f32(s_l + row * 4) * alpha + l_sum);
@@ -618,38 +700,36 @@ pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_hmma_f16(
             scale_o!(o0); scale_o!(o1); scale_o!(o2); scale_o!(o3);
         }
 
-        // Load V[32][256] f16
         let mut iv = 0u32;
         while iv < 8 {
             let idx = tid + iv * 128;
             let kr = idx >> 5;
-            let kd = ((idx & 31) * 8) as usize;
+            let kc8 = idx & 31;
             let kp = kv_b + (kr as i32);
             let vv = if kp <= max_p {
-                ldg_u4(v_cache.add(((kp as usize) * 2 + kvh) * 256 + kd) as *const u32)
+                ldg_u4(v_cache.add(((kp as usize) * 2 + kvh) * 256 + ((kc8 * 8) as usize)) as *const u32)
             } else {
                 [0u32; 4]
             };
-            sts_u4(s_kv + idx * 16, vv);
+            sts_u4(s_kv + kr * QKV_STRIDE_B + kc8 * 16, vv);
             iv += 1;
         }
         bar_sync();
 
-        // P@V: 4 warps x 64 cols = 256 cols
         {
             let d0_b = (hw * 64 + qp_n + group * 4) * 2;
-            let a_rb = s_p + a_frag_row * 64;
+            let a_rb = s_p + a_frag_row * P_STRIDE_B;
             let mut kk = 0u32;
             while kk < 32 {
                 let ap = lds_u4(a_rb + kk * 2);
-                let row0 = s_kv + (kk + t) * 512 + d0_b;
+                let row0 = s_kv + (kk + t) * QKV_STRIDE_B + d0_b;
                 let b00 = lds_u2(row0); let b01 = lds_u2(row0 + 32);
                 let b02 = lds_u2(row0 + 64); let b03 = lds_u2(row0 + 96);
                 o0 = mma_m8n8k4_row_row_f32(ap[0], ap[1], b00[0], b00[1], o0);
                 o1 = mma_m8n8k4_row_row_f32(ap[0], ap[1], b01[0], b01[1], o1);
                 o2 = mma_m8n8k4_row_row_f32(ap[0], ap[1], b02[0], b02[1], o2);
                 o3 = mma_m8n8k4_row_row_f32(ap[0], ap[1], b03[0], b03[1], o3);
-                let row1 = row0 + 4 * 512;
+                let row1 = row0 + 4 * QKV_STRIDE_B;
                 let b10 = lds_u2(row1); let b11 = lds_u2(row1 + 32);
                 let b12 = lds_u2(row1 + 64); let b13 = lds_u2(row1 + 96);
                 o0 = mma_m8n8k4_row_row_f32(ap[2], ap[3], b10[0], b10[1], o0);
@@ -663,7 +743,6 @@ pub unsafe extern "ptx-kernel" fn q35_causal_flash_attn_gated_hmma_f16(
         kv_b += 32;
     }
 
-    // Epilogue: normalize + exact sigmoid(gate)
     let r0 = qp_m + r_off;
     let r1 = r0 + 2;
     let qi_r0 = qi0 + (r0 as i32);

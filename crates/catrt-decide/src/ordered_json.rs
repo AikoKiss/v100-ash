@@ -73,7 +73,12 @@ impl<'a> Parser<'a> {
         self.i += 1;
         while self.i < self.b.len() {
             match self.b[self.i] {
-                b'\\' => self.i += 2,
+                b'\\' => {
+                    if self.i + 1 >= self.b.len() {
+                        return Err("unterminated escape".into());
+                    }
+                    self.i += 2;
+                }
                 b'"' => {
                     self.i += 1;
                     let slice = std::str::from_utf8(&self.b[start..self.i])
@@ -112,7 +117,11 @@ impl<'a> Parser<'a> {
                         }
                         self.i += 1;
                         let v = self.parse_val()?;
-                        map.push((k, v));
+                        if let Some(pos) = map.iter().position(|(ek, _)| ek == &k) {
+                            map[pos].1 = v;
+                        } else {
+                            map.push((k, v));
+                        }
                         self.skip_ws();
                         if self.i >= self.b.len() { return Err("unterminated object".into()); }
                         match self.b[self.i] {
@@ -156,6 +165,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 let raw = std::str::from_utf8(&self.b[s..self.i]).map_err(|e| e.to_string())?;
+                let _: serde_json::Number = serde_json::from_str(raw).map_err(|e| format!("invalid number: {e}"))?;
                 OrdVal::Num(raw.to_string())
             }
             c => return Err(format!("unexpected byte '{}'", c as char)),

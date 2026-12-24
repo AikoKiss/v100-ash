@@ -1,4 +1,4 @@
-//! Pure-Rust SM70 glue, DFlash2 attention/KV, QSA top-K expand, and TP=2 LM-head final argmax kernels.
+//! Pure-Rust SM70 glue, QSA top-K expand, TP=2 LM-head argmax/filter, and bulk state copy kernels.
 use crate::sm70_intrinsics::*;
 
 /// Final reduction of `lm_head_block_argmax_m8_f16` outputs [M, num_blocks] -> [M] (val, id).
@@ -20,7 +20,7 @@ pub unsafe extern "ptx-kernel" fn lm_head_reduce_argmax_f32(
     let smem_i = smem_v.add(4) as *mut i32;
 
     let mut bv = -1.0e30f32;
-    let mut bi = -1i32;
+    let mut bi = i32::MAX;
     let mut i = tid;
     while i < nb {
         let v = *block_vals.add(mi * nb + i);
@@ -42,7 +42,7 @@ pub unsafe extern "ptx-kernel" fn lm_head_reduce_argmax_f32(
     bar_sync();
     if warp == 0 {
         let mut wv = if lane < 4 { *smem_v.add(lane) } else { -1.0e30f32 };
-        let mut wi = if lane < 4 { *smem_i.add(lane) } else { 9999999i32 };
+        let mut wi = if lane < 4 { *smem_i.add(lane) } else { i32::MAX };
         let mut o2 = 2u32;
         while o2 > 0 {
             let ov = shfl_bfly_f32(wv, o2);
@@ -72,7 +72,7 @@ pub unsafe extern "ptx-kernel" fn tp2_merge_argmax_i32(
 ) {
     let tid = tid_x() as i32;
     if tid == 0 && !peer_flag.is_null() {
-        while ld_volatile_u32(peer_flag) < expected_seq {}
+        while (ld_volatile_u32(peer_flag) as i32).wrapping_sub(expected_seq as i32) < 0 {}
     }
     syncwarp(0xFFFFFFFF);
     if tid < m {
@@ -85,10 +85,10 @@ pub unsafe extern "ptx-kernel" fn tp2_merge_argmax_i32(
     }
 }
 
-/// Fused QSA Top-1024 page-4 selector -> expands to up to 4096 token indices!
-/// Uses exact parallel threshold-free selection for up to 16384 groups (64K context) —
-/// for > 4096 tokens, runs 1 CTA per query.
-/// Grid: (num_q, 1, 1), Block: (256, 1, 1).
+/// Fused QSA Top-1024 page-4 selector -> expands to up to 4096 token indices (supports full 128K / 32768 groups!).
+/// Uses 24-iter exact f32 threshold bisection + strictly-above Phase 1 (`> hi`) + recency-first tie fill (`[lo, hi]`)
+/// so high-scoring recent groups near the end of context are NEVER dropped!
+/// Grid: (num_q, 1, 1), Block: (256, 1, 1), smem: 256 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn qsa_topk_groups_expand_i32(
     scores: *const f32,       // [num_q, max_groups]
@@ -97,14 +97,15 @@ pub unsafe extern "ptx-kernel" fn qsa_topk_groups_expand_i32(
     out_indices: *mut i32,    // [num_q, out_width] (budget + 3)
     num_q: i32,
     max_groups: i32,
-    budget_groups: i32,       // budget / 4 = 1024
-    out_width: i32,           // 4099
+    budget_groups: i32,       // budget / 4 = 1024 (decode) or 512 (prefill)
+    out_width: i32,           // 4099 or 2051
 ) {
     let qi = ctaid_x() as i32;
     if qi >= num_q { return; }
     let tid = tid_x() as usize;
     let qi_u = qi as usize;
-    let ng = *q_num_groups.add(qi_u);
+    let raw_ng = *q_num_groups.add(qi_u);
+    let ng = if raw_ng < 0 { 0 } else if raw_ng > max_groups { max_groups } else { raw_ng };
     let pos = *q_pos.add(qi_u);
     let s_row = scores.add(qi_u * (max_groups as usize));
     let o_row = out_indices.add(qi_u * (out_width as usize));
@@ -120,12 +121,11 @@ pub unsafe extern "ptx-kernel" fn qsa_topk_groups_expand_i32(
         return;
     }
 
-    // Binary search score threshold `tau` such that count(score >= tau) ~ budget_groups (24 iters = exact f32!).
     let smem = dyn_smem_ptr() as *mut f32;
     let s_cnt = smem as *mut u32;
     let mut lo = 0.0f32;
-    let mut hi = 0.0f32;
-    // Find max score
+
+    // Find max score across [0..ng)
     let mut lmax = -1.0e30f32;
     let mut g = tid as i32;
     while g < ng {
@@ -143,10 +143,11 @@ pub unsafe extern "ptx-kernel" fn qsa_topk_groups_expand_i32(
         *smem = m;
     }
     bar_sync();
-    hi = *smem;
+    let mut hi = *smem;
 
+    // 24 iterations resolves f32 mantissa; invariant: count(>= lo) > budget_groups >= count(>= hi).
     let mut it = 0usize;
-    while it < 20 {
+    while it < 24 {
         let mid = 0.5f32 * (lo + hi);
         let mut lc = 0u32;
         let mut g2 = tid as i32;
@@ -163,14 +164,15 @@ pub unsafe extern "ptx-kernel" fn qsa_topk_groups_expand_i32(
         bar_sync();
         it += 1;
     }
-    let tau = lo;
-    // Emit selected groups (strictly > tau first, then == tau up to budget_groups) + trailing partial group (pos - pos%4 ..= pos)
+
+    // Phase 1: Emit all groups strictly > hi (guaranteed count <= budget_groups, ZERO high-score drops!).
+    let tau_hi = hi;
     if tid == 0 { *s_cnt = 0; }
     bar_sync();
     let mut g3 = tid as i32;
     while g3 < ng {
         let v = *s_row.add(g3 as usize);
-        if v > tau {
+        if v > tau_hi {
             let slot = atomic_add_shared_u32(s_cnt, 1) as i32;
             if slot < budget_groups {
                 let base_tok = g3 * 4;
@@ -184,24 +186,30 @@ pub unsafe extern "ptx-kernel" fn qsa_topk_groups_expand_i32(
         g3 += 256;
     }
     bar_sync();
+
+    // Phase 2: Fill remaining boundary/tie slots from [lo, tau_hi] scanning from most recent (ng-1..=0),
+    // then append trailing partial group [ng*4 ..= pos].
     if tid == 0 {
         let mut slot = (*s_cnt as i32).min(budget_groups);
-        let mut g4 = 0i32;
-        while g4 < ng && slot < budget_groups {
-            if *s_row.add(g4 as usize) == tau {
-                let base_tok = g4 * 4;
-                let base_out = (slot * 4) as usize;
-                *o_row.add(base_out) = base_tok;
-                *o_row.add(base_out + 1) = base_tok + 1;
-                *o_row.add(base_out + 2) = base_tok + 2;
-                *o_row.add(base_out + 3) = base_tok + 3;
-                slot += 1;
+        if slot < budget_groups {
+            // First pick exact == tau_hi (if any), then [lo, tau_hi), newest-first.
+            let mut g4 = ng - 1;
+            while g4 >= 0 && slot < budget_groups {
+                let v = *s_row.add(g4 as usize);
+                if v >= lo && v <= tau_hi {
+                    let base_tok = g4 * 4;
+                    let base_out = (slot * 4) as usize;
+                    *o_row.add(base_out) = base_tok;
+                    *o_row.add(base_out + 1) = base_tok + 1;
+                    *o_row.add(base_out + 2) = base_tok + 2;
+                    *o_row.add(base_out + 3) = base_tok + 3;
+                    slot += 1;
+                }
+                g4 -= 1;
             }
-            g4 += 1;
         }
         let mut out_pos = slot * 4;
-        let rem_start = ng * 4;
-        let mut t = rem_start;
+        let mut t = (raw_ng * 4).max(0);
         while t <= pos && out_pos < out_width {
             *o_row.add(out_pos as usize) = t;
             out_pos += 1;
@@ -212,183 +220,6 @@ pub unsafe extern "ptx-kernel" fn qsa_topk_groups_expand_i32(
             out_pos += 1;
         }
     }
-}
-
-/// Elementwise FP16 SwiGLU: `out[i] = silu(gate[i]) * up[i]`.
-/// Grid: ((n + 255) / 256, 1, 1), Block: (256, 1, 1).
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn silu_mul_f16(
-    gate: *const u16,
-    up: *const u16,
-    out: *mut u16,
-    n: i32,
-) {
-    let i = (ctaid_x() * 256 + tid_x()) as i32;
-    if i >= n { return; }
-    let idx = i as usize;
-    let g = cvt_f16_to_f32(*gate.add(idx));
-    let u = cvt_f16_to_f32(*up.add(idx));
-    *out.add(idx) = cvt_f32_to_f16(fast_silu(g) * u);
-}
-
-/// Elementwise FP16 residual add: `io[i] += addend[i]`.
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn add_f16_inplace(
-    io: *mut u16,
-    addend: *const u16,
-    n: i32,
-) {
-    let i = (ctaid_x() * 256 + tid_x()) as i32;
-    if i >= n { return; }
-    let idx = i as usize;
-    let a = cvt_f16_to_f32(*io.add(idx));
-    let b = cvt_f16_to_f32(*addend.add(idx));
-    *io.add(idx) = cvt_f32_to_f16(a + b);
-}
-
-/// Standard RMSNorm + NeoX RoPE (full head_dim=128) for DFlash2 Q/K!
-/// Grid: (num_tokens, num_heads, 1), Block: (128, 1, 1), smem: 544 bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn dflash_qk_norm_rope_f16(
-    x_in: *const u16,       // [num_tokens, num_heads, 128]
-    norm_w: *const u16,     // [128] (standard RMSNorm)
-    positions: *const i32,  // [num_tokens]
-    x_out: *mut u16,        // [num_tokens, num_heads, 128]
-    num_tokens: i32,
-    num_heads: i32,
-    rope_theta: f32,
-    eps: f32,
-) {
-    let tok = ctaid_x() as i32;
-    if tok >= num_tokens { return; }
-    let h = ctaid_y() as usize;
-    let d = tid_x() as usize;
-    let warp = d >> 5;
-    let lane = d & 31;
-    let smem = dyn_smem_ptr() as *mut f32;
-    let s_vec = smem;
-    let s_red = smem.add(128);
-
-    let off = ((tok as usize) * (num_heads as usize) + h) * 128 + d;
-    let xv = cvt_f16_to_f32(*x_in.add(off));
-    let nw = cvt_f16_to_f32(*norm_w.add(d));
-    let ss = warp_reduce_sum(xv * xv);
-    if lane == 0 { *s_red.add(warp) = ss; }
-    bar_sync();
-    let inv = rsqrt_f32((*s_red + *s_red.add(1) + *s_red.add(2) + *s_red.add(3)) * (1.0 / 128.0) + eps);
-    *s_vec.add(d) = xv * inv * nw;
-    bar_sync();
-
-    if d < 64 {
-        let pos = *positions.add(tok as usize) as f32;
-        let exp_arg = (d as f32) * (2.0f32 / 128.0f32);
-        let inv_freq = fast_exp(-16.11809565095832f32 * exp_arg); // theta = 1e7
-        let _ = rope_theta;
-        let (s, c) = sin_cos_f32(pos * inv_freq);
-        let x0 = *s_vec.add(d);
-        let x1 = *s_vec.add(d + 64);
-        *s_vec.add(d) = x0 * c - x1 * s;
-        *s_vec.add(d + 64) = x1 * c + x0 * s;
-    }
-    bar_sync();
-    *x_out.add(off) = cvt_f32_to_f16(*s_vec.add(d));
-}
-
-/// DFlash2 sliding-window attention (D=128, Hkv=1, Hq=8, FP16 KV cache):
-/// Attends over `ctx_len` target context KV entries + causal draft tokens `0..=q_local`!
-/// Grid: (Hq_local, num_q, 1), Block: (128, 1, 1), smem: 32 bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn dflash_self_attn_f16(
-    q_in: *const u16,      // [num_q, Hq, 128]
-    ctx_k: *const u16,     // [ctx_len, 128]
-    ctx_v: *const u16,     // [ctx_len, 128]
-    dft_k: *const u16,     // [num_q, 128]
-    dft_v: *const u16,     // [num_q, 128]
-    out: *mut u16,         // [num_q, Hq, 128]
-    ctx_len: i32,
-    num_q: i32,
-    hq_local: i32,
-    block_size: i32,       // 8 (causal within each draft block!)
-) {
-    let h = ctaid_x() as usize;
-    let qi = ctaid_y() as i32;
-    if qi >= num_q { return; }
-    let d = tid_x() as usize;
-    let warp = d >> 5;
-    let lane = d & 31;
-    let smem = dyn_smem_ptr() as *mut f32;
-
-    let q_scale = 0.08838834764831845f32; // 1 / sqrt(128)
-    let qv = cvt_f16_to_f32(*q_in.add(((qi as usize) * (hq_local as usize) + h) * 128 + d)) * q_scale;
-
-    let mut m_i = -1.0e30f32;
-    let mut l_i = 0.0f32;
-    let mut acc = 0.0f32;
-
-    // 1. Attend over context KV [0..ctx_len)
-    let mut ci = 0i32;
-    while ci < ctx_len {
-        let kv = cvt_f16_to_f32(*ctx_k.add((ci as usize) * 128 + d));
-        let p = warp_reduce_sum(qv * kv);
-        if lane == 0 { *smem.add(warp) = p; }
-        bar_sync();
-        let sc = *smem + *smem.add(1) + *smem.add(2) + *smem.add(3);
-        let nm = if sc > m_i { sc } else { m_i };
-        let al = fast_exp(m_i - nm);
-        let pr = fast_exp(sc - nm);
-        let vv = cvt_f16_to_f32(*ctx_v.add((ci as usize) * 128 + d));
-        acc = acc * al + pr * vv;
-        l_i = l_i * al + pr;
-        m_i = nm;
-        bar_sync();
-        ci += 1;
-    }
-
-    // 2. Attend causally within current draft block (non-causal bidirectional within DFlash2 block?
-    // DFlash2 draft model uses causal mask `j <= q_local`!)
-    let blk_start = (qi / block_size) * block_size;
-    let mut di = blk_start;
-    while di <= qi {
-        let kv = cvt_f16_to_f32(*dft_k.add((di as usize) * 128 + d));
-        let p = warp_reduce_sum(qv * kv);
-        if lane == 0 { *smem.add(warp) = p; }
-        bar_sync();
-        let sc = *smem + *smem.add(1) + *smem.add(2) + *smem.add(3);
-        let nm = if sc > m_i { sc } else { m_i };
-        let al = fast_exp(m_i - nm);
-        let pr = fast_exp(sc - nm);
-        let vv = cvt_f16_to_f32(*dft_v.add((di as usize) * 128 + d));
-        acc = acc * al + pr * vv;
-        l_i = l_i * al + pr;
-        m_i = nm;
-        bar_sync();
-        di += 1;
-    }
-
-    *out.add(((qi as usize) * (hq_local as usize) + h) * 128 + d) = cvt_f32_to_f16(acc / l_i);
-}
-
-/// Fused Embedding Lookup [M, 2048] (for DFlash2 input token embedding, TP=2 sharded vocab).
-/// Grid: (M, 1, 1), Block: (256, 1, 1).
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn embed_lookup_f16(
-    table: *const u32,     // [V_local, 1024] u32
-    ids: *const i32,       // [M]
-    out: *mut u32,         // [M, 1024] u32
-    m: i32,
-    vocab_start: i32,
-    vocab_local: i32,
-) {
-    let row = ctaid_x() as i32;
-    if row >= m { return; }
-    let tid = tid_x() as usize;
-    let tok = *ids.add(row as usize) - vocab_start;
-    let vals = if tok >= 0 && tok < vocab_local {
-        ldg_u4(table.add((tok as usize) * 1024 + tid * 4))
-    } else {
-        [0u32; 4]
-    };
-    stg_u4(out.add((row as usize) * 1024 + tid * 4), vals);
 }
 
 /// Per-row max over local FP16 LM head logits [M, vocab_local] (16 CTAs/row, ignores NaN/Inf).
@@ -510,10 +341,11 @@ pub unsafe extern "ptx-kernel" fn lm_logits_filter_sumexp_p2p_f16(
 
     if tid == 0 {
         if !peer_flag.is_null() {
-            while ld_volatile_u32(peer_flag) < expected_seq {}
+            while (ld_volatile_u32(peer_flag) as i32).wrapping_sub(expected_seq as i32) < 0 {}
+            threadfence();
         }
         let lm = *loc_max.add(row);
-        let pm = *peer_max.add(row);
+        let pm = ldcg_f32(peer_max.add(row));
         let gm = if pm > lm { pm } else { lm };
         if blk == 0 {
             *out_gmax.add(row) = gm;
@@ -610,6 +442,76 @@ pub unsafe extern "ptx-kernel" fn lm_logits_filter_sumexp_p2p_f16(
         ws = warp_reduce_sum(ws);
         if lane == 0 && ws > 0.0f32 {
             atomic_add_f32(out_loc_sumexp.add(row), ws);
+        }
+    }
+}
+
+/// 1-Launch Fused Prefix-Cache Hybrid State Save/Restore Kernel!
+/// Replaces 71 sequential `cuMemcpyDtoDAsync_v2` calls per GPU (~0.6 ms -> < 0.03 ms!).
+/// `mode == 0`: save `seq_slot -> pool_idx`; `mode != 0`: restore `pool_idx -> seq_slot`.
+/// Grid: (480 + 30 + 8 + 10 = 528, 1, 1), Block: (256, 1, 1).
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn prefix_state_copy_kernel(
+    gdn_ssm_scratch: *const u64,  // [30] base ptrs (stride 1,048,576 B = 262,144 u32)
+    gdn_ssm_pool: *const u64,     // [30] base ptrs
+    gdn_conv_scratch: *const u64, // [30] base ptrs (stride 24,576 B = 6,144 u32)
+    gdn_conv_pool: *const u64,    // [30] base ptrs
+    qsa_rawk_scratch: *const u64, // [10] base ptrs (stride 1,024 B = 256 u32)
+    qsa_rawk_pool: *const u64,    // [10] base ptrs
+    ple_scratch: *mut u32,        // base ptr (stride 147,456 B = 36,864 u32)
+    ple_pool: *mut u32,           // base ptr
+    seq_slot: i32,
+    pool_idx: i32,
+    mode: i32,
+) {
+    let bid = ctaid_x() as usize;
+    let tid = tid_x() as usize;
+    let s_idx = seq_slot as usize;
+    let p_idx = pool_idx as usize;
+    let is_restore = mode != 0;
+
+    if bid < 480 {
+        let layer = bid >> 4;
+        let tile = bid & 15;
+        let sc_ptr = (*gdn_ssm_scratch.add(layer) as *mut u32).add(s_idx * 262144 + tile * 16384);
+        let pl_ptr = (*gdn_ssm_pool.add(layer) as *mut u32).add(p_idx * 262144 + tile * 16384);
+        let (dst, src) = if is_restore { (sc_ptr, pl_ptr as *const u32) } else { (pl_ptr, sc_ptr as *const u32) };
+        let mut i = 0usize;
+        while i < 16 {
+            let off = (i * 256 + tid) * 4;
+            stg_u4(dst.add(off), ldg_u4(src.add(off)));
+            i += 1;
+        }
+    } else if bid < 510 {
+        let layer = bid - 480;
+        let sc_ptr = (*gdn_conv_scratch.add(layer) as *mut u32).add(s_idx * 6144);
+        let pl_ptr = (*gdn_conv_pool.add(layer) as *mut u32).add(p_idx * 6144);
+        let (dst, src) = if is_restore { (sc_ptr, pl_ptr as *const u32) } else { (pl_ptr, sc_ptr as *const u32) };
+        let mut i = 0usize;
+        while i < 6 {
+            let off = (i * 256 + tid) * 4;
+            stg_u4(dst.add(off), ldg_u4(src.add(off)));
+            i += 1;
+        }
+    } else if bid < 518 {
+        let tile = bid - 510;
+        let sc_ptr = ple_scratch.add(s_idx * 36864);
+        let pl_ptr = ple_pool.add(p_idx * 36864);
+        let (dst, src) = if is_restore { (sc_ptr, pl_ptr as *const u32) } else { (pl_ptr, sc_ptr as *const u32) };
+        let mut vec_i = tile * 256 + tid;
+        while vec_i < 9216 {
+            let off = vec_i * 4;
+            stg_u4(dst.add(off), ldg_u4(src.add(off)));
+            vec_i += 2048;
+        }
+    } else if bid < 528 {
+        if tid < 64 {
+            let layer = bid - 518;
+            let sc_ptr = (*qsa_rawk_scratch.add(layer) as *mut u32).add(s_idx * 256);
+            let pl_ptr = (*qsa_rawk_pool.add(layer) as *mut u32).add(p_idx * 256);
+            let (dst, src) = if is_restore { (sc_ptr, pl_ptr as *const u32) } else { (pl_ptr, sc_ptr as *const u32) };
+            let off = tid * 4;
+            stg_u4(dst.add(off), ldg_u4(src.add(off)));
         }
     }
 }

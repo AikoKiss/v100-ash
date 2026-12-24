@@ -38,6 +38,20 @@ fn filter_items(v: Value) -> Result<Value, Error> {
     Ok(Value::from(out))
 }
 
+#[derive(serde::Serialize)]
+struct TemplateCtx<'a> {
+    messages: &'a [JsonValue],
+    add_generation_prompt: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [JsonValue]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enable_thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preserve_thinking: Option<bool>,
+}
+
 impl ChatTemplate {
     pub fn load_file(path: &str) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path)
@@ -81,24 +95,16 @@ impl ChatTemplate {
             .env
             .get_template(self.template_name)
             .map_err(|e| format!("template lookup failed: {e}"))?;
-        let mut ctx = serde_json::Map::new();
-        ctx.insert("messages".into(), JsonValue::Array(messages.to_vec()));
-        ctx.insert("add_generation_prompt".into(), JsonValue::Bool(add_generation_prompt));
-        if let Some(t) = tools {
-            if !t.is_empty() {
-                ctx.insert("tools".into(), JsonValue::Array(t.to_vec()));
-            }
-        }
-        if let Some(et) = enable_thinking {
-            ctx.insert("enable_thinking".into(), JsonValue::Bool(et));
-        }
-        if let Some(re) = reasoning_effort {
-            ctx.insert("reasoning_effort".into(), JsonValue::String(re.to_string()));
-        }
-        if let Some(pt) = preserve_thinking {
-            ctx.insert("preserve_thinking".into(), JsonValue::Bool(pt));
-        }
-        tmpl.render(JsonValue::Object(ctx))
+        let tools_opt = tools.filter(|t| !t.is_empty());
+        let ctx = TemplateCtx {
+            messages,
+            add_generation_prompt,
+            tools: tools_opt,
+            enable_thinking,
+            reasoning_effort,
+            preserve_thinking,
+        };
+        tmpl.render(ctx)
             .map_err(|e| format!("chat template render error: {e}"))
     }
 }

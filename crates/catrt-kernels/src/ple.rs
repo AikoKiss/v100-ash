@@ -16,8 +16,17 @@ use crate::sm70_intrinsics::*;
 
 #[inline(always)]
 fn py_mod_i64(a: i64, m: i64) -> i64 {
-    let r = a % m;
-    if r < 0 { r + m } else { r }
+    if m <= 0 {
+        return 0;
+    }
+    let mu = m as u64;
+    let rem = if a >= 0 {
+        (a as u64) % mu
+    } else {
+        let r_neg = (a.wrapping_neg() as u64) % mu;
+        if r_neg == 0 { 0 } else { mu - r_neg }
+    };
+    rem as i64
 }
 
 /// Exact Qwen4 PLE n-gram hash kernel on GPU.
@@ -188,11 +197,11 @@ pub unsafe extern "ptx-kernel" fn ple_gate_norm_f16(
             let abs_s = if scaled < 0.0 { -scaled } else { scaled };
             let mag = sqrt_f32(if abs_s < 1e-6 { 1e-6 } else { abs_s });
             let signed = if scaled < 0.0 { -mag } else { mag };
-            *smem.add(24) = fast_sigmoid(signed);
+            *smem = fast_sigmoid(signed);
         }
     }
     bar_sync();
-    let gate = *smem.add(24);
+    let gate = *smem;
 
     let vv = ldg_u4(val_in.add(voff));
     let (v0,v1)=cvt_f16x2_to_f32x2(vv[0]); let (v2,v3)=cvt_f16x2_to_f32x2(vv[1]);
@@ -292,6 +301,139 @@ pub unsafe extern "ptx-kernel" fn ple_dilated_conv_add_f16(
         let mut j = 0usize;
         while j < 9 {
             *stp.add(j) = cvt_f32_to_f16(ring[j]);
+            j += 1;
+        }
+    }
+}
+
+/// Parallel 128-bit vectorized PLE Dilated Causal Conv1D + Residual Add for Prefill (`T > 8`)!
+/// Reads `conv_in[t - 9, t - 6, t - 3, t]` (or `conv_state_io` for `t < 9`) in parallel across all 80 SMs.
+/// Grid: (t_len, 4, 1), Block: (256, 1, 1) -> 4 * 256 * 8 = 8192 channels per token!
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn ple_dilated_conv_add_prefill_f16(
+    conv_in: *const u16,       // [T, 8192] f16
+    gv_in: *const u32,         // [T, 4096] u32 (= 8192 f16)
+    conv_w: *const u32,        // [8192, 2] u32 (= [8192, 4] f16)
+    conv_state_ro: *const u16, // [8192, 9] f16 (read-only initial state for this sequence slot)
+    h_io: *mut u32,            // [T, 4096] u32 (adds gv + conv_out)
+    t_len: i32,
+) {
+    let t = ctaid_x() as i32;
+    if t >= t_len {
+        return;
+    }
+    let ch0 = (ctaid_y() as usize) * 2048 + (tid_x() as usize) * 8;
+    let tu = t as usize;
+    let u32_off = tu * 4096 + (ch0 >> 1);
+
+    let gv = ldg_u4(gv_in.add(u32_off));
+    let hv = ldg_u4(h_io.add(u32_off));
+    let x_cur = ldg_u4(conv_in.add(tu * 8192 + ch0) as *const u32);
+
+    let load_tap = |dt: i32| -> [f32; 8] {
+        let tp = t - dt;
+        if tp >= 0 {
+            let v = ldg_u4(conv_in.add((tp as usize) * 8192 + ch0) as *const u32);
+            let (a0, a1) = cvt_f16x2_to_f32x2(v[0]);
+            let (a2, a3) = cvt_f16x2_to_f32x2(v[1]);
+            let (a4, a5) = cvt_f16x2_to_f32x2(v[2]);
+            let (a6, a7) = cvt_f16x2_to_f32x2(v[3]);
+            [a0, a1, a2, a3, a4, a5, a6, a7]
+        } else {
+            let r_idx = (9 + tp) as usize;
+            [
+                cvt_f16_to_f32(*conv_state_ro.add((ch0 + 0) * 9 + r_idx)),
+                cvt_f16_to_f32(*conv_state_ro.add((ch0 + 1) * 9 + r_idx)),
+                cvt_f16_to_f32(*conv_state_ro.add((ch0 + 2) * 9 + r_idx)),
+                cvt_f16_to_f32(*conv_state_ro.add((ch0 + 3) * 9 + r_idx)),
+                cvt_f16_to_f32(*conv_state_ro.add((ch0 + 4) * 9 + r_idx)),
+                cvt_f16_to_f32(*conv_state_ro.add((ch0 + 5) * 9 + r_idx)),
+                cvt_f16_to_f32(*conv_state_ro.add((ch0 + 6) * 9 + r_idx)),
+                cvt_f16_to_f32(*conv_state_ro.add((ch0 + 7) * 9 + r_idx)),
+            ]
+        }
+    };
+
+    let t9 = load_tap(9);
+    let t6 = load_tap(6);
+    let t3 = load_tap(3);
+    let (x0, x1) = cvt_f16x2_to_f32x2(x_cur[0]);
+    let (x2, x3) = cvt_f16x2_to_f32x2(x_cur[1]);
+    let (x4, x5) = cvt_f16x2_to_f32x2(x_cur[2]);
+    let (x6, x7) = cvt_f16x2_to_f32x2(x_cur[3]);
+    let tc = [x0, x1, x2, x3, x4, x5, x6, x7];
+
+    let (g0, g1) = cvt_f16x2_to_f32x2(gv[0]);
+    let (g2, g3) = cvt_f16x2_to_f32x2(gv[1]);
+    let (g4, g5) = cvt_f16x2_to_f32x2(gv[2]);
+    let (g6, g7) = cvt_f16x2_to_f32x2(gv[3]);
+    let gf = [g0, g1, g2, g3, g4, g5, g6, g7];
+
+    let (h0, h1) = cvt_f16x2_to_f32x2(hv[0]);
+    let (h2, h3) = cvt_f16x2_to_f32x2(hv[1]);
+    let (h4, h5) = cvt_f16x2_to_f32x2(hv[2]);
+    let (h6, h7) = cvt_f16x2_to_f32x2(hv[3]);
+    let hf = [h0, h1, h2, h3, h4, h5, h6, h7];
+
+    let w_a = ldg_u4(conv_w.add(ch0 * 2));
+    let w_c = ldg_u4(conv_w.add((ch0 + 2) * 2));
+    let w_b = ldg_u4(conv_w.add((ch0 + 4) * 2));
+    let w_d = ldg_u4(conv_w.add((ch0 + 6) * 2));
+    let eval_ch = |k: usize, wp0: u32, wp1: u32| -> f32 {
+        let (w0, w1) = cvt_f16x2_to_f32x2(wp0);
+        let (w2, w3) = cvt_f16x2_to_f32x2(wp1);
+        let co = fast_silu(t9[k] * w0 + t6[k] * w1 + t3[k] * w2 + tc[k] * w3);
+        hf[k] + gf[k] + co
+    };
+
+    let o0 = eval_ch(0, w_a[0], w_a[1]);
+    let o1 = eval_ch(1, w_a[2], w_a[3]);
+    let o2 = eval_ch(2, w_c[0], w_c[1]);
+    let o3 = eval_ch(3, w_c[2], w_c[3]);
+    let o4 = eval_ch(4, w_b[0], w_b[1]);
+    let o5 = eval_ch(5, w_b[2], w_b[3]);
+    let o6 = eval_ch(6, w_d[0], w_d[1]);
+    let o7 = eval_ch(7, w_d[2], w_d[3]);
+
+    stg_u4(h_io.add(u32_off), [
+        cvt_f32x2_to_f16x2(o0, o1),
+        cvt_f32x2_to_f16x2(o2, o3),
+        cvt_f32x2_to_f16x2(o4, o5),
+        cvt_f32x2_to_f16x2(o6, o7),
+    ]);
+}
+
+/// Commit final 9 tokens of `conv_in[T, 8192]` into `conv_state_io[8192, 9]` after `ple_dilated_conv_add_prefill_f16`.
+/// Grid: (32, 1, 1), Block: (256, 1, 1).
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn ple_update_conv_state_f16(
+    conv_in: *const u16,     // [T, 8192] f16
+    conv_state_io: *mut u16, // [8192, 9] f16
+    t_len: i32,
+) {
+    let ch = (ctaid_x() * 256 + tid_x()) as usize;
+    if ch >= 8192 || t_len <= 0 {
+        return;
+    }
+    let stp = conv_state_io.add(ch * 9);
+    let tu = t_len as usize;
+    if tu >= 9 {
+        let start = tu - 9;
+        let mut j = 0usize;
+        while j < 9 {
+            *stp.add(j) = *conv_in.add((start + j) * 8192 + ch);
+            j += 1;
+        }
+    } else {
+        let keep = 9 - tu;
+        let mut j = 0usize;
+        while j < keep {
+            *stp.add(j) = *stp.add(tu + j);
+            j += 1;
+        }
+        let mut j = 0usize;
+        while j < tu {
+            *stp.add(keep + j) = *conv_in.add(j * 8192 + ch);
             j += 1;
         }
     }

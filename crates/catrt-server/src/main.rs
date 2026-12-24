@@ -17,16 +17,17 @@ use axum::{
     Json, Router,
 };
 use catrt_model::sampler::SamplingParams;
+use catrt_model::weights::VOCAB_SIZE;
 use catrt_model::Tp2Engine;
 use chat_template::ChatTemplate;
-use futures_util::stream::Stream;
+use futures_util::stream;
 use parsers::{forced_tool_prefix, parse_qwen3_coder_tool_calls, parse_thinking, StreamThinkSplitter};
 use scheduler::{run_engine_loop, EngineEvent, GenRequest, SpecMetrics};
-use std::sync::atomic::Ordering;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokenizers::Tokenizer;
@@ -34,12 +35,35 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 const SERVED_MODELS: &[&str] = &["qwen35-35b-a3b", "qwen36-35b-a3b", "qwen4-35b-a3b"];
+const MAX_MODEL_LEN: usize = 131_072;
 
 struct AppState {
     tokenizer: Tokenizer,
     template: ChatTemplate,
     tx: mpsc::UnboundedSender<GenRequest>,
     metrics: Arc<SpecMetrics>,
+    in_flight: AtomicUsize,
+    max_pending: usize,
+}
+
+struct InFlightGuard(Arc<AppState>);
+
+impl InFlightGuard {
+    fn try_acquire(st: &Arc<AppState>) -> Option<Self> {
+        let prev = st.in_flight.fetch_add(1, Ordering::AcqRel);
+        if prev >= st.max_pending {
+            st.in_flight.fetch_sub(1, Ordering::AcqRel);
+            None
+        } else {
+            Some(Self(st.clone()))
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn unix_now() -> u64 {
@@ -90,57 +114,90 @@ fn decode_tok(tok: &Tokenizer, id: i32) -> String {
 }
 
 
+fn partial_stop_hold_len(text: &str, stops: &[String]) -> usize {
+    let mut max_hold = 0usize;
+    for st in stops {
+        if st.len() <= 1 {
+            continue;
+        }
+        let max_n = (st.len() - 1).min(text.len());
+        for n in (1..=max_n).rev() {
+            if st.is_char_boundary(n) && text.ends_with(&st[..n]) {
+                if n > max_hold {
+                    max_hold = n;
+                }
+                break;
+            }
+        }
+    }
+    max_hold
+}
+
+/// O(1) sliding-anchor UTF-8-safe incremental BPE decoder with multi-token stop-string prefix holdback!
 struct IncDecoder {
     ids: Vec<i32>,
-    prev_single: String,
-    prev_full_len: usize,
+    anchor_idx: usize,
+    anchor_emitted_bytes: usize,
+    pending_text: String,
 }
 
 impl IncDecoder {
     fn new() -> Self {
-        Self { ids: Vec::new(), prev_single: String::new(), prev_full_len: 0 }
+        Self {
+            ids: Vec::new(),
+            anchor_idx: 0,
+            anchor_emitted_bytes: 0,
+            pending_text: String::new(),
+        }
     }
 
     fn push_and_delta(&mut self, tok: &Tokenizer, id: i32, stops: &[String]) -> (String, bool) {
         self.ids.push(id);
-        if !stops.is_empty() {
-            let full = decode_all(tok, &self.ids);
-            let (trimmed, hit) = trim_stop_strings(&full, stops);
-            let piece = if trimmed.len() > self.prev_full_len {
-                let p = trimmed[self.prev_full_len..].to_string();
-                self.prev_full_len = trimmed.len();
-                p
-            } else {
-                String::new()
-            };
-            return (piece, hit);
+        let tail = decode_all(tok, &self.ids[self.anchor_idx..]);
+        let valid = tail.trim_end_matches('\u{FFFD}');
+        if valid.len() > self.anchor_emitted_bytes {
+            self.pending_text.push_str(&valid[self.anchor_emitted_bytes..]);
+            self.anchor_emitted_bytes = valid.len();
         }
-        let n = self.ids.len();
-        if n == 1 {
-            let s = decode_tok(tok, id);
-            self.prev_single = s.clone();
-            self.prev_full_len = s.len();
-            return (s, false);
-        }
-        let prev_id = self.ids[n - 2];
-        let pair = decode_all(tok, &[prev_id, id]);
-        if let Some(suffix) = pair.strip_prefix(&self.prev_single) {
-            if !suffix.contains('\u{FFFD}') {
-                let out = suffix.to_string();
-                self.prev_full_len += out.len();
-                self.prev_single = decode_tok(tok, id);
-                return (out, false);
+        // Slide anchor forward once UTF-8 boundary is clean and window >= 16 tokens (strictly O(1) decode!)
+        if valid.len() == tail.len() && (self.ids.len() - self.anchor_idx) >= 16 {
+            let keep = 4usize;
+            let next_anchor = self.ids.len() - keep;
+            let keep_str = decode_all(tok, &self.ids[next_anchor..]);
+            if !keep_str.contains('\u{FFFD}') && tail.ends_with(&keep_str) {
+                self.anchor_idx = next_anchor;
+                self.anchor_emitted_bytes = keep_str.len();
             }
         }
-        let full = decode_all(tok, &self.ids);
-        let piece = if full.len() > self.prev_full_len {
-            full[self.prev_full_len..].to_string()
-        } else {
-            String::new()
-        };
-        self.prev_full_len = full.len();
-        self.prev_single = decode_tok(tok, id);
-        (piece, false)
+
+        if stops.is_empty() {
+            return (std::mem::take(&mut self.pending_text), false);
+        }
+
+        let (trimmed, hit) = trim_stop_strings(&self.pending_text, stops);
+        if hit {
+            self.pending_text.clear();
+            return (trimmed, true);
+        }
+        let hold = partial_stop_hold_len(&self.pending_text, stops);
+        let emit_len = self.pending_text.len().saturating_sub(hold);
+        if emit_len == 0 {
+            return (String::new(), false);
+        }
+        let out = self.pending_text[..emit_len].to_string();
+        self.pending_text.drain(..emit_len);
+        (out, false)
+    }
+
+    fn flush(&mut self, tok: &Tokenizer) -> String {
+        if self.anchor_idx < self.ids.len() {
+            let tail = decode_all(tok, &self.ids[self.anchor_idx..]);
+            if tail.len() > self.anchor_emitted_bytes {
+                self.pending_text.push_str(&tail[self.anchor_emitted_bytes..]);
+                self.anchor_emitted_bytes = tail.len();
+            }
+        }
+        std::mem::take(&mut self.pending_text)
     }
 }
 
@@ -256,6 +313,21 @@ async fn chat_completions(
     State(st): State<Arc<AppState>>,
     Json(req): Json<ChatCompletionReq>,
 ) -> Response {
+    let Some(guard) = InFlightGuard::try_acquire(&st) else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": {"message": "server queue is full, retry shortly"}})),
+        )
+            .into_response();
+    };
+    if req.messages.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "messages must not be empty"}})),
+        )
+            .into_response();
+    }
+
     let model = req.model.unwrap_or_else(|| SERVED_MODELS[0].to_string());
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(1024);
     let enable_thinking = req
@@ -300,7 +372,41 @@ async fn chat_completions(
         Ok(t) => t,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
     };
+    if prompt_tokens.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "rendered chat prompt produced 0 tokens"}})),
+        )
+            .into_response();
+    }
+    if prompt_tokens.len() >= MAX_MODEL_LEN {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": format!("prompt length {} exceeds max_model_len {}", prompt_tokens.len(), MAX_MODEL_LEN)}})),
+        )
+            .into_response();
+    }
     let pt_count = prompt_tokens.len();
+
+    // Compute exact prefix boundary before the final message for Turn-1 prefix caching!
+    let prefix_hint = if req.messages.len() >= 2 && pt_count >= 96 {
+        st.template
+            .render(
+                &req.messages[..req.messages.len() - 1],
+                req.tools.as_deref(),
+                enable_thinking,
+                reasoning_effort,
+                preserve_thinking,
+                false,
+            )
+            .ok()
+            .and_then(|pfx_str| encode_str(&st.tokenizer, &pfx_str).ok())
+            .filter(|pfx_toks| pfx_toks.len() >= 64 && pfx_toks.len() < pt_count && prompt_tokens.starts_with(pfx_toks))
+            .map(|pfx_toks| pfx_toks.len())
+    } else {
+        None
+    };
+
     let stops = parse_stops(req.stop.as_ref());
     let want_json = req
         .response_format
@@ -319,13 +425,20 @@ async fn chat_completions(
         req.seed,
         None,
     );
+    let stop_token_ids: Vec<i32> = req
+        .stop_token_ids
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&id| id >= 0 && (id as usize) < VOCAB_SIZE)
+        .collect();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let gen_req = GenRequest {
         prompt_tokens,
+        prefix_hint,
         max_tokens,
         params,
         ignore_eos: req.ignore_eos.unwrap_or(false),
-        stop_token_ids: req.stop_token_ids.unwrap_or_default(),
+        stop_token_ids,
         prompt_logprobs: None,
         tx: ev_tx,
     };
@@ -339,77 +452,124 @@ async fn chat_completions(
     let include_usage = req.stream_options.as_ref().and_then(|o| o.include_usage).unwrap_or(false);
 
     if is_stream {
-        let st_c = st.clone();
-        let model_c = model.clone();
-        let id_c = id.clone();
-        let stops_c = stops.clone();
-        let tool_pfx_c = tool_prefix.clone();
-        let stream = async_stream(move |out| async move {
-            let role_chunk = json!({
-                "id": id_c, "object": "chat.completion.chunk", "created": created, "model": model_c,
-                "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
-            });
-            out.send(Ok(Event::default().data(role_chunk.to_string()))).await;
-
-            let mut splitter = StreamThinkSplitter::new(prompt_opened_think && tool_pfx_c.is_none());
-            let mut dec = IncDecoder::new();
-            let mut stopped = false;
-            let mut finish_reason = "length".to_string();
-            let mut comp_tokens = 0usize;
-
-            while let Some(ev) = ev_rx.recv().await {
-                match ev {
-                    EngineEvent::Delta(d) => {
-                        comp_tokens += 1;
-                        let (piece, hit_stop) = dec.push_and_delta(&st_c.tokenizer, d.token, &stops_c);
+        struct ChatSseState {
+            _guard: InFlightGuard,
+            st: Arc<AppState>,
+            ev_rx: mpsc::UnboundedReceiver<EngineEvent>,
+            id: String,
+            model: String,
+            created: u64,
+            pt_count: usize,
+            include_usage: bool,
+            stops: Vec<String>,
+            splitter: StreamThinkSplitter,
+            dec: IncDecoder,
+            comp_tokens: usize,
+            pending: VecDeque<Event>,
+            finished: bool,
+        }
+        let role_chunk = json!({
+            "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
+        });
+        let mut init_q = VecDeque::with_capacity(4);
+        init_q.push_back(Event::default().data(role_chunk.to_string()));
+        let sse_state = ChatSseState {
+            _guard: guard,
+            st: st.clone(),
+            ev_rx,
+            id,
+            model,
+            created,
+            pt_count,
+            include_usage,
+            stops,
+            splitter: StreamThinkSplitter::new(prompt_opened_think && tool_prefix.is_none()),
+            dec: IncDecoder::new(),
+            comp_tokens: 0,
+            pending: init_q,
+            finished: false,
+        };
+        let stream = stream::unfold(sse_state, |mut s| async move {
+            loop {
+                if let Some(ev) = s.pending.pop_front() {
+                    return Some((Ok::<Event, Infallible>(ev), s));
+                }
+                if s.finished {
+                    return None;
+                }
+                let mut finish_reason_opt: Option<String> = None;
+                let mut hit_client_stop = false;
+                match s.ev_rx.recv().await {
+                    Some(EngineEvent::Delta(d)) => {
+                        s.comp_tokens += 1;
+                        let (piece, hit_stop) = s.dec.push_and_delta(&s.st.tokenizer, d.token, &s.stops);
                         if !piece.is_empty() {
-                            let (rd, cd) = splitter.push(&piece);
+                            let (rd, cd) = s.splitter.push(&piece);
                             if !rd.is_empty() || !cd.is_empty() {
                                 let mut delta = serde_json::Map::new();
                                 if !rd.is_empty() { delta.insert("reasoning_content".into(), json!(rd)); }
                                 if !cd.is_empty() { delta.insert("content".into(), json!(cd)); }
                                 let chunk = json!({
-                                    "id": id_c, "object": "chat.completion.chunk", "created": created, "model": model_c,
+                                    "id": s.id, "object": "chat.completion.chunk", "created": s.created, "model": s.model,
                                     "choices": [{"index": 0, "delta": Value::Object(delta), "finish_reason": null}]
                                 });
-                                if out.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
-                                    return;
-                                }
+                                s.pending.push_back(Event::default().data(chunk.to_string()));
                             }
                         }
                         if hit_stop {
-                            stopped = true;
-                            finish_reason = "stop".to_string();
-                            break;
+                            hit_client_stop = true;
+                            finish_reason_opt = Some("stop".to_string());
                         }
                     }
-                    EngineEvent::Done { finish_reason: fr, completion_tokens: ct, .. } => {
-                        if !stopped {
-                            finish_reason = fr;
-                            comp_tokens = ct;
-                        }
-                        break;
+                    Some(EngineEvent::Done { finish_reason: fr, completion_tokens: ct, .. }) => {
+                        s.comp_tokens = ct;
+                        finish_reason_opt = Some(fr);
+                    }
+                    None => {
+                        finish_reason_opt = Some("length".to_string());
                     }
                 }
+                if let Some(finish_reason) = finish_reason_opt {
+                    s.finished = true;
+                    // Close ev_rx immediately so scheduler aborts if hit_client_stop!
+                    s.ev_rx.close();
+                    if !hit_client_stop {
+                        let tail = s.dec.flush(&s.st.tokenizer);
+                        if !tail.is_empty() {
+                            let (rd, cd) = s.splitter.push(&tail);
+                            if !rd.is_empty() || !cd.is_empty() {
+                                let mut delta = serde_json::Map::new();
+                                if !rd.is_empty() { delta.insert("reasoning_content".into(), json!(rd)); }
+                                if !cd.is_empty() { delta.insert("content".into(), json!(cd)); }
+                                let chunk = json!({
+                                    "id": s.id, "object": "chat.completion.chunk", "created": s.created, "model": s.model,
+                                    "choices": [{"index": 0, "delta": Value::Object(delta), "finish_reason": null}]
+                                });
+                                s.pending.push_back(Event::default().data(chunk.to_string()));
+                            }
+                        }
+                    }
+                    let (rf, cf) = s.splitter.flush();
+                    if !rf.is_empty() || !cf.is_empty() {
+                        let mut delta = serde_json::Map::new();
+                        if !rf.is_empty() { delta.insert("reasoning_content".into(), json!(rf)); }
+                        if !cf.is_empty() { delta.insert("content".into(), json!(cf)); }
+                        let chunk = json!({
+                            "id": s.id, "object": "chat.completion.chunk", "created": s.created, "model": s.model,
+                            "choices": [{"index": 0, "delta": Value::Object(delta), "finish_reason": null}]
+                        });
+                        s.pending.push_back(Event::default().data(chunk.to_string()));
+                    }
+                    let end_chunk = json!({
+                        "id": s.id, "object": "chat.completion.chunk", "created": s.created, "model": s.model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                        "usage": if s.include_usage { json!({"prompt_tokens": s.pt_count, "completion_tokens": s.comp_tokens, "total_tokens": s.pt_count + s.comp_tokens}) } else { Value::Null }
+                    });
+                    s.pending.push_back(Event::default().data(end_chunk.to_string()));
+                    s.pending.push_back(Event::default().data("[DONE]"));
+                }
             }
-            let (rf, cf) = splitter.flush();
-            if !rf.is_empty() || !cf.is_empty() {
-                let mut delta = serde_json::Map::new();
-                if !rf.is_empty() { delta.insert("reasoning_content".into(), json!(rf)); }
-                if !cf.is_empty() { delta.insert("content".into(), json!(cf)); }
-                let chunk = json!({
-                    "id": id_c, "object": "chat.completion.chunk", "created": created, "model": model_c,
-                    "choices": [{"index": 0, "delta": Value::Object(delta), "finish_reason": null}]
-                });
-                let _ = out.send(Ok(Event::default().data(chunk.to_string()))).await;
-            }
-            let end_chunk = json!({
-                "id": id_c, "object": "chat.completion.chunk", "created": created, "model": model_c,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                "usage": if include_usage { json!({"prompt_tokens": pt_count, "completion_tokens": comp_tokens, "total_tokens": pt_count + comp_tokens}) } else { Value::Null }
-            });
-            let _ = out.send(Ok(Event::default().data(end_chunk.to_string()))).await;
-            let _ = out.send(Ok(Event::default().data("[DONE]"))).await;
         });
         return Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
     }
@@ -500,15 +660,52 @@ async fn completions(
     State(st): State<Arc<AppState>>,
     Json(req): Json<CompletionReq>,
 ) -> Response {
+    let Some(guard) = InFlightGuard::try_acquire(&st) else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": "server queue is full, retry shortly"})),
+        )
+            .into_response();
+    };
     let model = req.model.unwrap_or_else(|| SERVED_MODELS[0].to_string());
     let prompt_tokens = match &req.prompt {
         Value::String(s) => match encode_str(&st.tokenizer, s) {
             Ok(t) => t,
             Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
         },
-        Value::Array(arr) => arr.iter().filter_map(|x| x.as_i64().map(|v| v as i32)).collect(),
+        Value::Array(arr) => {
+            let mut toks = Vec::with_capacity(arr.len());
+            for x in arr {
+                let Some(v) = x.as_i64() else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": "prompt token array must contain only integer token IDs"})),
+                    )
+                        .into_response();
+                };
+                if v < 0 || v >= VOCAB_SIZE as i64 {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": format!("token ID {v} out of valid range 0..{VOCAB_SIZE}")})),
+                    )
+                        .into_response();
+                }
+                toks.push(v as i32);
+            }
+            toks
+        }
         _ => return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid prompt"}))).into_response(),
     };
+    if prompt_tokens.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "prompt must not be empty"}))).into_response();
+    }
+    if prompt_tokens.len() >= MAX_MODEL_LEN {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": format!("prompt length {} exceeds max_model_len {}", prompt_tokens.len(), MAX_MODEL_LEN)})),
+        )
+            .into_response();
+    }
     let pt_count = prompt_tokens.len();
     let max_tokens = req.max_tokens.unwrap_or(16);
     let stops = parse_stops(req.stop.as_ref());
@@ -523,13 +720,20 @@ async fn completions(
         req.seed,
         None,
     );
+    let stop_token_ids: Vec<i32> = req
+        .stop_token_ids
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&id| id >= 0 && (id as usize) < VOCAB_SIZE)
+        .collect();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let gen_req = GenRequest {
         prompt_tokens,
+        prefix_hint: None,
         max_tokens,
         params,
         ignore_eos: req.ignore_eos.unwrap_or(false),
-        stop_token_ids: req.stop_token_ids.unwrap_or_default(),
+        stop_token_ids,
         prompt_logprobs: req.prompt_logprobs,
         tx: ev_tx,
     };
@@ -543,44 +747,92 @@ async fn completions(
     let include_usage = req.stream_options.as_ref().and_then(|o| o.include_usage).unwrap_or(false);
 
     if is_stream {
-        let st_c = st.clone();
-        let model_c = model.clone();
-        let id_c = id.clone();
-        let stops_c = stops.clone();
-        let stream = async_stream(move |out| async move {
-            let mut dec = IncDecoder::new();
-            let mut finish_reason = "length".to_string();
-            let mut comp_tokens = 0usize;
-            while let Some(ev) = ev_rx.recv().await {
-                match ev {
-                    EngineEvent::Delta(d) => {
-                        comp_tokens += 1;
-                        let (piece, hit_stop) = dec.push_and_delta(&st_c.tokenizer, d.token, &stops_c);
+        struct CmplSseState {
+            _guard: InFlightGuard,
+            st: Arc<AppState>,
+            ev_rx: mpsc::UnboundedReceiver<EngineEvent>,
+            id: String,
+            model: String,
+            created: u64,
+            pt_count: usize,
+            include_usage: bool,
+            stops: Vec<String>,
+            dec: IncDecoder,
+            comp_tokens: usize,
+            pending: VecDeque<Event>,
+            finished: bool,
+        }
+        let sse_state = CmplSseState {
+            _guard: guard,
+            st: st.clone(),
+            ev_rx,
+            id,
+            model,
+            created,
+            pt_count,
+            include_usage,
+            stops,
+            dec: IncDecoder::new(),
+            comp_tokens: 0,
+            pending: VecDeque::with_capacity(4),
+            finished: false,
+        };
+        let stream = stream::unfold(sse_state, |mut s| async move {
+            loop {
+                if let Some(ev) = s.pending.pop_front() {
+                    return Some((Ok::<Event, Infallible>(ev), s));
+                }
+                if s.finished {
+                    return None;
+                }
+                let mut finish_reason_opt: Option<String> = None;
+                let mut hit_client_stop = false;
+                match s.ev_rx.recv().await {
+                    Some(EngineEvent::Delta(d)) => {
+                        s.comp_tokens += 1;
+                        let (piece, hit_stop) = s.dec.push_and_delta(&s.st.tokenizer, d.token, &s.stops);
                         if !piece.is_empty() {
                             let chunk = json!({
-                                "id": id_c, "object": "text_completion", "created": created, "model": model_c,
+                                "id": s.id, "object": "text_completion", "created": s.created, "model": s.model,
                                 "choices": [{"index": 0, "text": piece, "finish_reason": null}]
                             });
-                            if out.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
-                                return;
-                            }
+                            s.pending.push_back(Event::default().data(chunk.to_string()));
                         }
-                        if hit_stop { finish_reason = "stop".to_string(); break; }
+                        if hit_stop {
+                            hit_client_stop = true;
+                            finish_reason_opt = Some("stop".to_string());
+                        }
                     }
-                    EngineEvent::Done { finish_reason: fr, completion_tokens: ct, .. } => {
-                        finish_reason = fr;
-                        comp_tokens = ct;
-                        break;
+                    Some(EngineEvent::Done { finish_reason: fr, completion_tokens: ct, .. }) => {
+                        s.comp_tokens = ct;
+                        finish_reason_opt = Some(fr);
+                    }
+                    None => {
+                        finish_reason_opt = Some("length".to_string());
                     }
                 }
+                if let Some(finish_reason) = finish_reason_opt {
+                    s.finished = true;
+                    s.ev_rx.close();
+                    if !hit_client_stop {
+                        let tail = s.dec.flush(&s.st.tokenizer);
+                        if !tail.is_empty() {
+                            let chunk = json!({
+                                "id": s.id, "object": "text_completion", "created": s.created, "model": s.model,
+                                "choices": [{"index": 0, "text": tail, "finish_reason": null}]
+                            });
+                            s.pending.push_back(Event::default().data(chunk.to_string()));
+                        }
+                    }
+                    let end_chunk = json!({
+                        "id": s.id, "object": "text_completion", "created": s.created, "model": s.model,
+                        "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
+                        "usage": if s.include_usage { json!({"prompt_tokens": s.pt_count, "completion_tokens": s.comp_tokens, "total_tokens": s.pt_count + s.comp_tokens}) } else { Value::Null }
+                    });
+                    s.pending.push_back(Event::default().data(end_chunk.to_string()));
+                    s.pending.push_back(Event::default().data("[DONE]"));
+                }
             }
-            let end_chunk = json!({
-                "id": id_c, "object": "text_completion", "created": created, "model": model_c,
-                "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
-                "usage": if include_usage { json!({"prompt_tokens": pt_count, "completion_tokens": comp_tokens, "total_tokens": pt_count + comp_tokens}) } else { Value::Null }
-            });
-            let _ = out.send(Ok(Event::default().data(end_chunk.to_string()))).await;
-            let _ = out.send(Ok(Event::default().data("[DONE]"))).await;
         });
         return Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
     }
@@ -646,14 +898,20 @@ async fn completions(
     .into_response()
 }
 
-fn async_stream<F, Fut>(f: F) -> impl Stream<Item = Result<Event, Infallible>>
-where
-    F: FnOnce(mpsc::Sender<Result<Event, Infallible>>) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    let (tx, rx) = mpsc::channel(64);
-    tokio::spawn(f(tx));
-    tokio_stream::wrappers::ReceiverStream::new(rx)
+fn resolve_cubin_path(arg: Option<&String>) -> String {
+    if let Some(p) = arg {
+        return p.clone();
+    }
+    for cand in [
+        "/dev/shm/catrt-rs-cubin/catrt_kernels_sm70.cubin",
+        "/opt/serve/catrt-rs/bin/catrt_kernels_sm70.cubin",
+        "bin/catrt_kernels_sm70.cubin",
+    ] {
+        if std::path::Path::new(cand).exists() {
+            return cand.to_string();
+        }
+    }
+    "/dev/shm/catrt-rs-cubin/catrt_kernels_sm70.cubin".to_string()
 }
 
 fn parse_args() -> HashMap<String, String> {
@@ -689,13 +947,14 @@ async fn main() -> Result<(), String> {
         .get("tokenizer-dir")
         .cloned()
         .unwrap_or_else(|| "/opt/serve/models/qwen4-35b-a3b-nvfp4/tokenizer-compat".to_string());
-    let cubin = args
-        .get("cubin")
-        .cloned()
-        .unwrap_or_else(|| "/dev/shm/catrt-rs-cubin/catrt_kernels_sm70.cubin".to_string());
+    let cubin = resolve_cubin_path(args.get("cubin"));
     let kv_blocks: usize = args.get("kv-blocks").and_then(|s| s.parse().ok()).unwrap_or(96);
     let prefix_slots: usize = args.get("prefix-slots").and_then(|s| s.parse().ok()).unwrap_or(32);
     let spec_k: usize = args.get("spec-k").and_then(|s| s.parse().ok()).unwrap_or(5);
+    let max_pending: usize = args.get("max-pending").and_then(|s| s.parse().ok()).unwrap_or(256);
+    if spec_k > 7 {
+        return Err(format!("--spec-k {spec_k} exceeds max supported 7 (M <= 8)"));
+    }
 
     eprintln!("[catrt-server] loading tokenizer & chat template from {tok_dir}...");
     let tokenizer = Tokenizer::from_file(format!("{tok_dir}/tokenizer.json"))
@@ -726,7 +985,14 @@ async fn main() -> Result<(), String> {
         .spawn(move || run_engine_loop(eng, spec_k, rx, metrics_eng))
         .map_err(|e| format!("failed to spawn scheduler thread: {e}"))?;
 
-    let state = Arc::new(AppState { tokenizer, template, tx, metrics });
+    let state = Arc::new(AppState {
+        tokenizer,
+        template,
+        tx,
+        metrics,
+        in_flight: AtomicUsize::new(0),
+        max_pending,
+    });
     let app = Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics_ep))

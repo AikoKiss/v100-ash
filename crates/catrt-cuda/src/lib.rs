@@ -237,8 +237,26 @@ impl Drop for CudaContext {
     }
 }
 
+#[inline]
+fn current_ctx() -> Result<CUcontext, String> {
+    let d = driver()?;
+    let mut ctx: CUcontext = ptr::null_mut();
+    check(unsafe { (d.cuCtxGetCurrent)(&mut ctx) }, "cuCtxGetCurrent")?;
+    Ok(ctx)
+}
+
+#[inline]
+unsafe fn bind_ctx_raw(d: &CudaDriver, ctx: CUcontext) {
+    if !ctx.is_null() {
+        unsafe {
+            let _ = (d.cuCtxSetCurrent)(ctx);
+        }
+    }
+}
+
 pub struct CudaStream {
     pub raw: CUstream,
+    pub ctx: CUcontext,
 }
 
 unsafe impl Send for CudaStream {}
@@ -247,9 +265,10 @@ unsafe impl Sync for CudaStream {}
 impl CudaStream {
     pub fn new() -> Result<Self, String> {
         let d = driver()?;
+        let ctx = current_ctx()?;
         let mut s: CUstream = ptr::null_mut();
         check(unsafe { (d.cuStreamCreate)(&mut s, CU_STREAM_NON_BLOCKING) }, "cuStreamCreate")?;
-        Ok(Self { raw: s })
+        Ok(Self { raw: s, ctx })
     }
 
     pub fn sync(&self) -> Result<(), String> {
@@ -278,20 +297,26 @@ impl CudaStream {
         let r = unsafe { (d.cuGraphInstantiateWithFlags)(&mut exec, g, 0) };
         unsafe { (d.cuGraphDestroy)(g); }
         check(r, "cuGraphInstantiateWithFlags")?;
-        Ok(CudaGraphExec { raw: exec })
+        Ok(CudaGraphExec { raw: exec, ctx: self.ctx })
     }
 }
 
 impl Drop for CudaStream {
     fn drop(&mut self) {
-        if let Ok(d) = driver() {
-            unsafe { let _ = (d.cuStreamDestroy_v2)(self.raw); }
+        if !self.raw.is_null() {
+            if let Ok(d) = driver() {
+                unsafe {
+                    bind_ctx_raw(d, self.ctx);
+                    let _ = (d.cuStreamDestroy_v2)(self.raw);
+                }
+            }
         }
     }
 }
 
 pub struct CudaEvent {
     pub raw: CUevent,
+    pub ctx: CUcontext,
 }
 
 unsafe impl Send for CudaEvent {}
@@ -300,10 +325,11 @@ unsafe impl Sync for CudaEvent {}
 impl CudaEvent {
     pub fn new(timing: bool) -> Result<Self, String> {
         let d = driver()?;
+        let ctx = current_ctx()?;
         let mut e: CUevent = ptr::null_mut();
         let flags = if timing { 0 } else { CU_EVENT_DISABLE_TIMING };
         check(unsafe { (d.cuEventCreate)(&mut e, flags) }, "cuEventCreate")?;
-        Ok(Self { raw: e })
+        Ok(Self { raw: e, ctx })
     }
 
     pub fn record(&self, stream: &CudaStream) -> Result<(), String> {
@@ -326,14 +352,20 @@ impl CudaEvent {
 
 impl Drop for CudaEvent {
     fn drop(&mut self) {
-        if let Ok(d) = driver() {
-            unsafe { let _ = (d.cuEventDestroy_v2)(self.raw); }
+        if !self.raw.is_null() {
+            if let Ok(d) = driver() {
+                unsafe {
+                    bind_ctx_raw(d, self.ctx);
+                    let _ = (d.cuEventDestroy_v2)(self.raw);
+                }
+            }
         }
     }
 }
 
 pub struct CudaGraphExec {
     pub raw: CUgraphExec,
+    pub ctx: CUcontext,
 }
 
 unsafe impl Send for CudaGraphExec {}
@@ -348,8 +380,13 @@ impl CudaGraphExec {
 
 impl Drop for CudaGraphExec {
     fn drop(&mut self) {
-        if let Ok(d) = driver() {
-            unsafe { let _ = (d.cuGraphExecDestroy)(self.raw); }
+        if !self.raw.is_null() {
+            if let Ok(d) = driver() {
+                unsafe {
+                    bind_ctx_raw(d, self.ctx);
+                    let _ = (d.cuGraphExecDestroy)(self.raw);
+                }
+            }
         }
     }
 }
@@ -357,6 +394,7 @@ impl Drop for CudaGraphExec {
 pub struct DeviceBuf {
     pub ptr: CUdeviceptr,
     pub bytes: usize,
+    pub ctx: CUcontext,
 }
 
 unsafe impl Send for DeviceBuf {}
@@ -366,9 +404,10 @@ impl DeviceBuf {
     pub fn alloc(bytes: usize) -> Result<Self, String> {
         let bytes = bytes.max(16);
         let d = driver()?;
+        let ctx = current_ctx()?;
         let mut ptr: CUdeviceptr = 0;
         check(unsafe { (d.cuMemAlloc_v2)(&mut ptr, bytes) }, "cuMemAlloc")?;
-        Ok(Self { ptr, bytes })
+        Ok(Self { ptr, bytes, ctx })
     }
 
     pub fn alloc_zeroed(bytes: usize, stream: &CudaStream) -> Result<Self, String> {
@@ -442,7 +481,10 @@ impl Drop for DeviceBuf {
     fn drop(&mut self) {
         if self.ptr != 0 {
             if let Ok(d) = driver() {
-                unsafe { let _ = (d.cuMemFree_v2)(self.ptr); }
+                unsafe {
+                    bind_ctx_raw(d, self.ctx);
+                    let _ = (d.cuMemFree_v2)(self.ptr);
+                }
             }
         }
     }
@@ -452,6 +494,7 @@ pub struct PinnedBuf<T> {
     pub host_ptr: *mut T,
     pub dev_ptr: CUdeviceptr,
     pub len: usize,
+    pub ctx: CUcontext,
     _marker: PhantomData<T>,
 }
 
@@ -460,19 +503,29 @@ unsafe impl<T: Sync> Sync for PinnedBuf<T> {}
 
 impl<T> PinnedBuf<T> {
     pub fn alloc(len: usize) -> Result<Self, String> {
-        let bytes = (len * std::mem::size_of::<T>()).max(16);
+        let bytes = len
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| "PinnedBuf size overflow".to_string())?
+            .max(16);
         let d = driver()?;
+        let ctx = current_ctx()?;
         let mut p: *mut c_void = ptr::null_mut();
         check(
             unsafe { (d.cuMemHostAlloc)(&mut p, bytes, CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP) },
             "cuMemHostAlloc",
         )?;
         let mut dev_ptr: CUdeviceptr = 0;
-        check(unsafe { (d.cuMemHostGetDevicePointer_v2)(&mut dev_ptr, p, 0) }, "cuMemHostGetDevicePointer")?;
+        if let Err(e) = check(unsafe { (d.cuMemHostGetDevicePointer_v2)(&mut dev_ptr, p, 0) }, "cuMemHostGetDevicePointer") {
+            unsafe {
+                let _ = (d.cuMemFreeHost)(p);
+            }
+            return Err(e);
+        }
         Ok(Self {
             host_ptr: p as *mut T,
             dev_ptr,
             len,
+            ctx,
             _marker: PhantomData,
         })
     }
@@ -492,7 +545,10 @@ impl<T> Drop for PinnedBuf<T> {
     fn drop(&mut self) {
         if !self.host_ptr.is_null() {
             if let Ok(d) = driver() {
-                unsafe { let _ = (d.cuMemFreeHost)(self.host_ptr as *mut c_void); }
+                unsafe {
+                    bind_ctx_raw(d, self.ctx);
+                    let _ = (d.cuMemFreeHost)(self.host_ptr as *mut c_void);
+                }
             }
         }
     }
@@ -500,6 +556,7 @@ impl<T> Drop for PinnedBuf<T> {
 
 pub struct CudaModule {
     pub raw: CUmodule,
+    pub ctx: CUcontext,
 }
 
 unsafe impl Send for CudaModule {}
@@ -508,9 +565,10 @@ unsafe impl Sync for CudaModule {}
 impl CudaModule {
     pub fn load_cubin(cubin: &[u8]) -> Result<Self, String> {
         let d = driver()?;
+        let ctx = current_ctx()?;
         let mut m: CUmodule = ptr::null_mut();
         check(unsafe { (d.cuModuleLoadData)(&mut m, cubin.as_ptr() as *const c_void) }, "cuModuleLoadData")?;
-        Ok(Self { raw: m })
+        Ok(Self { raw: m, ctx })
     }
 
     pub fn load_file(path: &str) -> Result<Self, String> {
@@ -529,8 +587,13 @@ impl CudaModule {
 
 impl Drop for CudaModule {
     fn drop(&mut self) {
-        if let Ok(d) = driver() {
-            unsafe { let _ = (d.cuModuleUnload)(self.raw); }
+        if !self.raw.is_null() {
+            if let Ok(d) = driver() {
+                unsafe {
+                    bind_ctx_raw(d, self.ctx);
+                    let _ = (d.cuModuleUnload)(self.raw);
+                }
+            }
         }
     }
 }
@@ -607,22 +670,4 @@ mod tests {
         );
         assert!(p01 && p10, "TP=2 P2P must be enabled between GPU 0 and GPU 1");
     }
-}
-
-#[macro_export]
-macro_rules! launch_kernel {
-    ($func:expr, $grid:expr, $block:expr, $smem:expr, $stream:expr $(, $arg:expr )* $(,)?) => {{
-        $( let mut _arg = $arg; )*
-        // Build stack array of *mut c_void via helper tuple
-        let mut _ptrs: [*mut std::ffi::c_void; { $crate::count_exprs!($($arg),*) }] = [
-            $( &mut { $arg } as *mut _ as *mut std::ffi::c_void ),*
-        ];
-        unsafe { $func.launch($grid, $block, $smem, $stream, &mut _ptrs) }
-    }};
-}
-
-#[macro_export]
-macro_rules! count_exprs {
-    () => { 0usize };
-    ($x:expr $(, $rest:expr)*) => { 1usize + $crate::count_exprs!($($rest),*) };
 }
